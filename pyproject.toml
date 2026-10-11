@@ -7,6 +7,13 @@ dependencies = ["fastapi>=0.115,<1", "pydantic>=2.10,<3", "uvicorn>=0.34,<1"]
 
 [project.optional-dependencies]
 media = ["faster-whisper>=1.2.1,<2", "pillow>=11,<14"]
+retrieval = [
+    "huggingface-hub>=0.30,<3",
+    "numpy>=1.26,<3",
+    "onnxruntime>=1.20,<2",
+    "tokenizers>=0.21,<1",
+    "turbovec==0.8.0",
+]
 gpu = [
     "nvidia-cublas-cu12==12.9.2.10; sys_platform == 'win32'",
     "nvidia-cuda-runtime-cu12==12.9.79; sys_platform == 'win32'",
@@ -18,4 +25,8 @@ dev = ["httpx>=0.28,<1", "pillow>=11,<14", "psutil>=6,<8", "pytest>=8,<10"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["media: exercises the installed local speech and OCR engines"]
+markers = [
+    "media: exercises the installed local speech and OCR engines",
+    "model: exercises the installed multilingual embedding model",
+    "archive_scale: exercises an on-disk large vector corpus",
+]
