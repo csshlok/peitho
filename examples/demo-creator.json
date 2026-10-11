@@ -1,0 +1,30 @@
+{
+  "creator": "demo_studio",
+  "posts": [
+    {
+      "id": "morning-routine",
+      "published_on": "2026-11-09",
+      "permalink": "https://example.invalid/posts/morning-routine",
+      "caption": "Minha rotina de manhã em três passos.",
+      "transcript": [
+        {"start_ms": 0, "text": "Hoje vou mostrar como preparo a pele de manhã."},
+        {"start_ms": 12400, "text": "O hidratante da Valeora está na minha rotina há duas semanas."}
+      ]
+    },
+    {
+      "id": "winter-skincare",
+      "published_on": "2026-11-18",
+      "permalink": "https://example.invalid/posts/winter-skincare",
+      "caption": "Winter skincare routine. Paid partnership with Valeora.",
+      "transcript": [
+        {"start_ms": 7900, "text": "I use a thicker moisturizer when the weather gets dry."}
+      ]
+    },
+    {
+      "id": "travel-checklist",
+      "published_on": "2026-11-25",
+      "permalink": "https://example.invalid/posts/travel-checklist",
+      "caption": "A checklist for packing skincare in a carry-on."
+    }
+  ]
+}
