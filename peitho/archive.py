@@ -5,14 +5,13 @@ import unicodedata
 from pathlib import Path
 
 from .manifest import creator_handle
-from .store import Store
+from .store import VISIBLE, Store
 
 EVIDENCE_FIELDS = """
     p.public_id AS evidence_id, post.public_id AS post_id, post.source_id,
     post.creator, post.published_on, post.permalink, post.post_type, p.source_kind,
     p.text, p.start_ms, p.end_ms, p.slide, p.language, p.confidence
 """
-VISIBLE = "(p.media_id IS NULL OR media.status IN ('transcribed','recognized'))"
 
 
 def import_manifest(database: Path, manifest: Path) -> tuple[str, int]:

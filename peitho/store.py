@@ -10,7 +10,10 @@ from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
-SCHEMA_VERSION = 1
+from .retrieval_schema import RETRIEVAL_SCHEMA
+
+SCHEMA_VERSION = 2
+VISIBLE = "(p.media_id IS NULL OR media.status IN ('transcribed','recognized'))"
 SCHEMA = """
 CREATE TABLE posts (
     id INTEGER PRIMARY KEY,
@@ -217,16 +220,21 @@ class Store:
                 row[0] for row in connection.execute("SELECT name FROM sqlite_master")
             }
             legacy = {"posts", "evidence"} <= names
-            if legacy:
-                self.backup(connection)
-            rename = "ALTER TABLE posts RENAME TO legacy_posts;" if legacy else ""
-            connection.executescript(f"BEGIN IMMEDIATE;\n{rename}\n{SCHEMA}")
-            if legacy:
-                self.migrate_legacy(connection)
+            if legacy or version:
+                self.backup(connection, version)
+            if version:
+                connection.executescript(f"BEGIN IMMEDIATE;\n{RETRIEVAL_SCHEMA}")
+            else:
+                rename = "ALTER TABLE posts RENAME TO legacy_posts;" if legacy else ""
+                connection.executescript(
+                    f"BEGIN IMMEDIATE;\n{rename}\n{SCHEMA}\n{RETRIEVAL_SCHEMA}"
+                )
+                if legacy:
+                    self.migrate_legacy(connection)
             connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
-    def backup(self, connection) -> None:
-        prefix = f"{self.database.name}.v0-{uuid4().hex[:8]}.bak"
+    def backup(self, connection, version: int) -> None:
+        prefix = f"{self.database.name}.v{version}-{uuid4().hex[:8]}.bak"
         target = self.database.with_name(prefix)
         pending = target.with_suffix(".part")
         destination = sqlite3.connect(pending)
