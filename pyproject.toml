@@ -1,0 +1,21 @@
+[project]
+name = "peitho"
+version = "0.1.0"
+description = "Local creator archive and evidence search"
+requires-python = ">=3.11,<3.15"
+dependencies = ["fastapi>=0.115,<1", "pydantic>=2.10,<3", "uvicorn>=0.34,<1"]
+
+[project.optional-dependencies]
+media = ["faster-whisper>=1.2.1,<2", "pillow>=11,<14"]
+gpu = [
+    "nvidia-cublas-cu12==12.9.2.10; sys_platform == 'win32'",
+    "nvidia-cuda-runtime-cu12==12.9.79; sys_platform == 'win32'",
+    "nvidia-cudnn-cu12==9.10.2.21; sys_platform == 'win32'",
+]
+
+[dependency-groups]
+dev = ["httpx>=0.28,<1", "pillow>=11,<14", "psutil>=6,<8", "pytest>=8,<10"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["media: exercises the installed local speech and OCR engines"]
