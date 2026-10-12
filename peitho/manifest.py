@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 import re
 from datetime import date
 from pathlib import Path, PureWindowsPath
@@ -10,10 +12,14 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationError,
     field_validator,
     model_validator,
 )
 
+LEGACY_LIMIT = 32 * 1024 * 1024
+MANIFEST_LIMIT = 2 * 1024 * 1024 * 1024
+LINE_LIMIT = 2 * 1024 * 1024
 VIDEO_FORMATS = {
     ".mp4": "mov",
     ".mov": "mov",
@@ -146,3 +152,97 @@ def media_path(root: Path, relative: str) -> Path:
     if not resolved.is_relative_to(root):
         raise ValueError("media path resolves outside the manifest directory")
     return resolved
+
+
+def file_signature(stream) -> tuple[int, int]:
+    info = os.fstat(stream.fileno())
+    return info.st_size, info.st_mtime_ns
+
+
+def prepare_snapshot(source: Path, target: Path, interrupted) -> bool:
+    """Freeze the manifest bytes once so byte-offset checkpoints survive restarts."""
+    if target.is_file():
+        return True
+    pending = target.with_suffix(".part")
+    with source.open("rb") as original, pending.open("wb") as output:
+        signature = file_signature(original)
+        if source.suffix.lower() == ".json":
+            data = original.read(LEGACY_LIMIT + 1)
+            if len(data) > LEGACY_LIMIT:
+                raise ValueError(
+                    "JSON manifest exceeds 32 MiB. Use JSON Lines for large archives"
+                )
+            payload = json.loads(data.decode("utf-8-sig"))
+            if not isinstance(payload, dict) or not isinstance(
+                payload.get("posts"), list
+            ):
+                raise ValueError(
+                    "JSON manifest must contain a creator and a posts list"
+                )
+            header = Header.model_validate(payload)
+            output.write(header.model_dump_json().encode("utf-8") + b"\n")
+            for post in payload["posts"]:
+                if interrupted():
+                    return False
+                output.write(
+                    json.dumps(post, ensure_ascii=True, separators=(",", ":")).encode()
+                    + b"\n"
+                )
+        else:
+            if signature[0] > MANIFEST_LIMIT:
+                raise ValueError("JSON Lines manifest exceeds 2 GiB")
+            remaining = MANIFEST_LIMIT
+            while block := original.read(1024 * 1024):
+                if interrupted():
+                    return False
+                remaining -= len(block)
+                if remaining < 0:
+                    raise ValueError("JSON Lines manifest exceeds 2 GiB")
+                output.write(block)
+        if file_signature(original) != signature:
+            raise ValueError(
+                "manifest changed while Peitho was reading it. Import it again"
+            )
+    pending.replace(target)
+    return True
+
+
+def read_batch(snapshot: Path, root: Path, offset: int, number: int, batch_size: int):
+    posts: list[Post] = []
+    with snapshot.open("rb") as stream:
+        header = Header.model_validate_json(
+            stream.readline(LINE_LIMIT + 1).removeprefix(b"\xef\xbb\xbf")
+        )
+        if offset:
+            stream.seek(offset)
+        input_bytes = 0
+        for index in range(batch_size):
+            line = stream.readline(LINE_LIMIT + 1)
+            if not line:
+                break
+            if len(line) > LINE_LIMIT:
+                raise ValueError(
+                    f"post {number + index + 1} exceeds the 2 MiB input limit"
+                )
+            try:
+                post = Post.model_validate_json(line)
+                for item in post.media:
+                    if item.path:
+                        media_path(root, item.path)
+            except (ValueError, OSError) as error:
+                detail = validation_message(error)
+                raise ValueError(f"post {number + index + 1}: {detail}") from error
+            posts.append(post)
+            input_bytes += len(line)
+            if input_bytes >= 4 * 1024 * 1024:
+                break
+        finished = not stream.peek(1)
+        return header.creator, posts, stream.tell(), finished
+
+
+def validation_message(error: Exception) -> str:
+    if isinstance(error, ValidationError):
+        detail = error.errors(include_url=False, include_input=False)[0]
+        location = ".".join(map(str, detail["loc"]))
+        return f"{location}: {detail['msg']}" if location else detail["msg"]
+    return str(error)
