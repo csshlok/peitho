@@ -160,6 +160,25 @@ def add_passages(
     )
 
 
+def prepared_passages(post) -> list[Passage]:
+    passages = [Passage("caption", post.caption)] if post.caption else []
+    passages.extend(
+        Passage(
+            "transcript",
+            segment.text,
+            segment.start_ms,
+            segment.end_ms,
+            language=segment.language,
+        )
+        for segment in post.transcript
+    )
+    return passages
+
+
+def prepared_digest(passages: list[Passage]) -> str:
+    return fingerprint(*(list(vars(passage).values()) for passage in passages))
+
+
 class Store:
     def __init__(self, database: Path):
         self.database = database.resolve()
@@ -261,3 +280,53 @@ class Store:
             )
         connection.execute("DROP TABLE evidence")
         connection.execute("DROP TABLE legacy_posts")
+
+    def publish_post(self, connection, job_id: str, creator: str, post) -> None:
+        key = post_identity(creator, post.id)
+        prepared = prepared_passages(post)
+        digest = prepared_digest(prepared)
+        existing = connection.execute(
+            "SELECT id, text_digest FROM posts WHERE public_id=?", (key,)
+        ).fetchone()
+        row = connection.execute(
+            """
+            INSERT INTO posts (public_id, creator, source_id, published_on, permalink, post_type, text_digest)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(public_id) DO UPDATE SET published_on=excluded.published_on,
+                permalink=excluded.permalink, post_type=excluded.post_type, text_digest=excluded.text_digest
+            RETURNING id
+        """,
+            (
+                key,
+                creator,
+                post.id,
+                post.published_on.isoformat(),
+                post.permalink,
+                post.post_type,
+                digest,
+            ),
+        ).fetchone()
+        post_id = row["id"]
+        if existing is None or existing["text_digest"] != digest:
+            connection.execute(
+                "DELETE FROM passages WHERE post_id=? AND media_id IS NULL", (post_id,)
+            )
+            add_passages(connection, post_id, key, "prepared", prepared)
+
+        for index, item in enumerate(post.media, 1):
+            slot = (
+                f"{item.kind}:slide:{item.slide}"
+                if item.slide is not None
+                else f"{item.kind}:item:{index}"
+            )
+            connection.execute(
+                """
+                INSERT INTO media (post_id, slot, job_id, path, kind, slide) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(post_id, slot) DO UPDATE SET job_id=excluded.job_id, path=excluded.path,
+                    slide=excluded.slide, status='pending', error_code=NULL, error=NULL
+            """,
+                (post_id, slot, job_id, item.path, item.kind, item.slide),
+            )
+        connection.execute(
+            "DELETE FROM media WHERE post_id=? AND job_id<>?", (post_id, job_id)
+        )
