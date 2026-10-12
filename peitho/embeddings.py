@@ -9,6 +9,8 @@ from threading import Lock
 from .media import revision
 from .store import fingerprint
 
+REPO = "intfloat/multilingual-e5-small"
+REVISION = "614241f622f53c4eeff9890bdc4f31cfecc418b3"
 DIMENSIONS = 384
 MAX_TOKENS = 256
 OVERLAP = 32
@@ -158,3 +160,15 @@ class EmbeddingModel:
         if not windows:
             raise ValueError("query has no searchable tokens")
         return self.encode(key, windows)[0]
+
+
+def prepare_retrieval(models: Path) -> None:
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(
+        REPO,
+        revision=REVISION,
+        token=False,
+        local_dir=models / "multilingual-e5-small",
+        allow_patterns=["onnx/model.onnx", "onnx/tokenizer.json"],
+    )
