@@ -152,3 +152,38 @@ class VectorIndex:
             )
         except OSError:
             return False
+
+    def candidates(self, db, key: str, vector, limit: int):
+        runtime = compressed_runtime()
+        if runtime is None:
+            return None
+
+        generations = db.execute(
+            "SELECT * FROM vector_generations WHERE model=? ORDER BY slot", (key,)
+        ).fetchall()
+        for item in generations:
+            name = item["name"]
+            if name in self.failed or not INDEX_NAME.fullmatch(name):
+                continue
+            try:
+                with self.lock:
+                    if self.cached_name != name:
+                        if not self.matches_file(item):
+                            raise ValueError("Vector generation digest mismatch")
+                        self.cached = runtime.load(str(self.store.work / name))
+                        self.cached.prepare()
+                        self.cached_name = name
+                    index = self.cached
+                    if len(index) != item["vectors"]:
+                        raise ValueError("Vector generation size mismatch")
+                    _, ids = index.search(
+                        vector.reshape(1, DIMENSIONS), k=min(len(index), limit)
+                    )
+                return list(map(int, ids[0])), item["through_id"]
+            except (OSError, RuntimeError, ValueError, KeyError):
+                with self.lock:
+                    self.failed.add(name)
+                    self.cached_name = None
+                    self.cached = None
+                LOG.warning("An unusable vector generation fell back to SQLite search.")
+        return None
