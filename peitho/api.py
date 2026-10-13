@@ -20,8 +20,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .archive import creators, resolve_evidence, search
+from .enrichment import Enrichment
 from .jobs import JobConflict, JobRunner, workspace_writer
 from .store import SCHEMA_VERSION, Store
+from .tags import read_tags, replace_overrides
 
 API_VERSION = 1
 
@@ -79,6 +81,42 @@ class MediaItem(BaseModel):
     digest: str | None
 
 
+class TagEdits(BaseModel, extra="forbid"):
+    add: list[str] = Field(default_factory=list, max_length=24)
+    hide: list[str] = Field(default_factory=list, max_length=24)
+
+
+class TagEvidence(BaseModel):
+    evidence_id: str
+    start_char: int
+    end_char: int
+    quote: str
+
+
+class PostTag(BaseModel):
+    id: str
+    label: str
+    kind: Literal["topic", "hashtag", "account", "custom"]
+    provenance: Literal["automatic", "manual"]
+    evidence: list[TagEvidence]
+
+
+class PostTags(BaseModel):
+    post_id: str
+    status: Literal["pending", "ready", "insufficient_text"]
+    tags: list[PostTag]
+    hidden: list[str]
+
+
+class RetrievalStatus(BaseModel):
+    available: bool
+    message: str | None
+    tags_pending: int
+    passages_pending: int
+    vectors: int
+    compressed_vectors: int
+
+
 class MediaPage(BaseModel):
     items: list[MediaItem]
     next_after: int | None
@@ -107,7 +145,12 @@ def api_error(
 
 
 def create_app(
-    store: Store, token: str, launch_id: str, *, runner: JobRunner | None = None
+    store: Store,
+    token: str,
+    launch_id: str,
+    *,
+    runner: JobRunner | None = None,
+    enrichment: Enrichment | None = None,
 ) -> FastAPI:
     if not (
         32 <= len(token) <= 512
@@ -118,6 +161,7 @@ def create_app(
             "PEITHO_API_TOKEN must be a URL-safe token of at least 32 characters"
         )
     runner = runner if runner is not None else JobRunner(store)
+    derived = enrichment if enrichment is not None else Enrichment(store)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -125,9 +169,13 @@ def create_app(
             store.initialize()
             runner.start()
             try:
+                derived.start()
                 yield
             finally:
-                runner.stop()
+                try:
+                    derived.stop()
+                finally:
+                    runner.stop()
 
     def authenticate(authorization: Annotated[str | None, Header()] = None):
         if not authorization or not compare_digest(
@@ -254,6 +302,18 @@ def create_app(
         source_kind: Literal["caption", "transcript", "ocr"] | None = None,
     ):
         return search(store.database, q, creator, limit, source_kind)
+
+    @routes.get("/retrieval/status", response_model=RetrievalStatus)
+    def retrieval_status():
+        return derived.status()
+
+    @routes.get("/posts/{post_id}/tags", response_model=PostTags)
+    def post_tags(post_id: str):
+        return read_tags(store, post_id)
+
+    @routes.put("/posts/{post_id}/tags", response_model=PostTags)
+    def edit_post_tags(post_id: str, body: TagEdits):
+        return replace_overrides(store, post_id, body.add, body.hide)
 
     @routes.get("/evidence/{evidence_id}", response_model=Evidence)
     def evidence(evidence_id: str):
