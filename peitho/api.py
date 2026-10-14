@@ -6,6 +6,7 @@ import socket
 import sqlite3
 import sys
 from contextlib import asynccontextmanager
+from datetime import date
 from hmac import compare_digest
 from pathlib import Path
 from threading import Thread
@@ -19,9 +20,11 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .archive import creators, resolve_evidence, search
+from .archive import creators, resolve_evidence
+from .embeddings import ModelUnavailable
 from .enrichment import Enrichment
 from .jobs import JobConflict, JobRunner, workspace_writer
+from .retrieval import Retrieval, Scope
 from .store import SCHEMA_VERSION, Store
 from .tags import read_tags, replace_overrides
 
@@ -64,6 +67,15 @@ class Evidence(BaseModel):
     slide: int | None
     language: str | None
     confidence: float | None
+
+
+class MatchingSpan(BaseModel):
+    start_char: int
+    end_char: int
+
+
+class SearchEvidence(Evidence):
+    matched_span: MatchingSpan | None = None
 
 
 class MediaItem(BaseModel):
@@ -162,6 +174,7 @@ def create_app(
         )
     runner = runner if runner is not None else JobRunner(store)
     derived = enrichment if enrichment is not None else Enrichment(store)
+    retrieval = Retrieval(store, derived)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -216,6 +229,10 @@ def create_app(
     @app.exception_handler(JobConflict)
     async def job_conflict(_request: Request, error: JobConflict):
         return api_error(409, "job_conflict", str(error))
+
+    @app.exception_handler(ModelUnavailable)
+    async def embedding_error(_request: Request, error: ModelUnavailable):
+        return api_error(503, "embedding_unavailable", str(error), retryable=True)
 
     @app.exception_handler(ValueError)
     async def value_error(_request: Request, error: ValueError):
@@ -294,14 +311,33 @@ def create_app(
             "next_after": rows[limit - 1]["id"] if len(rows) > limit else None,
         }
 
-    @routes.get("/search", response_model=list[Evidence])
+    @routes.get(
+        "/search",
+        response_model=list[SearchEvidence],
+        response_model_exclude_unset=True,
+    )
     def find(
-        q: Annotated[str, Query(min_length=1, max_length=500)],
+        q: Annotated[str, Query(max_length=500)] = "",
         creator: Annotated[str | None, Query(max_length=31)] = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 10,
         source_kind: Literal["caption", "transcript", "ocr"] | None = None,
+        mode: Literal["keyword", "semantic", "hybrid"] = "keyword",
+        tag: Annotated[str | None, Query(max_length=136)] = None,
+        start: date | None = None,
+        end: date | None = None,
+        post_type: Annotated[str | None, Query(max_length=64)] = None,
+        language: Annotated[str | None, Query(max_length=35)] = None,
     ):
-        return search(store.database, q, creator, limit, source_kind)
+        scope = Scope(
+            creator=creator,
+            source_kind=source_kind,
+            tag=tag,
+            start=start,
+            end=end,
+            post_type=post_type,
+            language=language,
+        )
+        return retrieval.find(q, mode=mode, scope=scope, limit=limit)
 
     @routes.get("/retrieval/status", response_model=RetrievalStatus)
     def retrieval_status():
