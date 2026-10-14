@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import asynccontextmanager
+from hmac import compare_digest
+from pathlib import Path
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from .archive import creators, resolve_evidence, search
+from .jobs import JobConflict, JobRunner, workspace_writer
+from .store import SCHEMA_VERSION, Store
+
+API_VERSION = 1
+
+
+class ImportRequest(BaseModel):
+    manifest: str = Field(min_length=1, max_length=4096)
+
+
+class ImportJob(BaseModel):
+    id: str
+    status: Literal[
+        "queued", "running", "paused", "blocked", "completed", "failed", "cancelled"
+    ]
+    stage: Literal["validate", "publish", "media"]
+    creator: str | None
+    total_posts: int
+    published_posts: int
+    media: dict[str, int]
+    error_code: str | None
+    error: str | None
+    requested_action: str | None
+    created_at: str
+    updated_at: str
+
+
+class Evidence(BaseModel):
+    evidence_id: str
+    post_id: str
+    source_id: str
+    creator: str
+    published_on: str
+    permalink: str
+    post_type: str | None
+    source_kind: Literal["caption", "transcript", "ocr"]
+    text: str
+    start_ms: int | None
+    end_ms: int | None
+    slide: int | None
+    language: str | None
+    confidence: float | None
+
+
+class MediaItem(BaseModel):
+    id: int
+    post_id: str
+    kind: str
+    slide: int | None
+    status: str
+    error_code: str | None
+    error: str | None
+    duration_ms: int | None
+    language: str | None
+    confidence: float | None
+    engine: str | None
+    digest: str | None
+
+
+class MediaPage(BaseModel):
+    items: list[MediaItem]
+    next_after: int | None
+
+
+class Creator(BaseModel):
+    creator: str
+    posts: int
+    first_post: str
+    last_post: str
+    media: dict[str, dict[str, int]]
+
+
+class CreatorPage(BaseModel):
+    items: list[Creator]
+    next_after: str | None
+
+
+def api_error(
+    status: int, code: str, message: str, *, retryable: bool = False
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status,
+        content={"error": {"code": code, "message": message, "retryable": retryable}},
+    )
+
+
+def create_app(
+    store: Store, token: str, launch_id: str, *, runner: JobRunner | None = None
+) -> FastAPI:
+    if not (
+        32 <= len(token) <= 512
+        and token.isascii()
+        and all(c.isalnum() or c in "-_" for c in token)
+    ):
+        raise ValueError(
+            "PEITHO_API_TOKEN must be a URL-safe token of at least 32 characters"
+        )
+    runner = runner if runner is not None else JobRunner(store)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        with workspace_writer(store):
+            store.initialize()
+            runner.start()
+            try:
+                yield
+            finally:
+                runner.stop()
+
+    def authenticate(authorization: Annotated[str | None, Header()] = None):
+        if not authorization or not compare_digest(
+            authorization.encode(), f"Bearer {token}".encode()
+        ):
+            raise HTTPException(
+                status_code=401, detail="Missing or invalid local API token."
+            )
+
+    app = FastAPI(
+        title="Peitho Backend",
+        version=str(API_VERSION),
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1"])
+    routes = APIRouter(prefix="/v1", dependencies=[Depends(authenticate)])
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(_request: Request, error: StarletteHTTPException):
+        return api_error(
+            error.status_code,
+            "unauthorized" if error.status_code == 401 else "request_failed",
+            str(error.detail),
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def request_error(_request: Request, error: RequestValidationError):
+        first = error.errors()[0]
+        return api_error(
+            422,
+            "invalid_request",
+            ".".join(map(str, first["loc"])) + ": " + first["msg"],
+        )
+
+    @app.exception_handler(JobConflict)
+    async def job_conflict(_request: Request, error: JobConflict):
+        return api_error(409, "job_conflict", str(error))
+
+    @app.exception_handler(ValueError)
+    async def value_error(_request: Request, error: ValueError):
+        return api_error(422, "invalid_request", str(error))
+
+    @app.exception_handler(LookupError)
+    async def lookup_error(_request: Request, error: LookupError):
+        return api_error(404, "not_found", str(error))
+
+    @app.exception_handler(OSError)
+    async def file_error(_request: Request, _error: OSError):
+        return api_error(
+            422,
+            "file_unavailable",
+            "The requested local file could not be accessed.",
+            retryable=True,
+        )
+
+    @app.exception_handler(sqlite3.Error)
+    async def archive_error(_request: Request, _error: sqlite3.Error):
+        return api_error(
+            503,
+            "archive_unavailable",
+            "The local archive could not be accessed.",
+            retryable=True,
+        )
+
+    @app.get("/health")
+    def health():
+        return {"service": "peitho", "alive": True}
+
+    @routes.get("/system/identity")
+    def identity():
+        return {
+            "service": "peitho",
+            "api_version": API_VERSION,
+            "schema_version": SCHEMA_VERSION,
+            "sqlite_version": sqlite3.sqlite_version,
+            "launch_id": launch_id,
+            "archive_ready": True,
+            "pid": os.getpid(),
+        }
+
+    @routes.get("/openapi.json")
+    def openapi():
+        return app.openapi()
+
+    @routes.get("/models")
+    def models():
+        return runner.media.capabilities()
+
+    @routes.post("/imports", status_code=202, response_model=ImportJob)
+    def new_import(body: ImportRequest):
+        manifest = Path(body.manifest)
+        if not manifest.is_absolute():
+            raise ValueError("manifest must be an absolute local path")
+        return runner.status(runner.queue(manifest))
+
+    @routes.get("/jobs/{job_id}", response_model=ImportJob)
+    def job_status(job_id: str):
+        return runner.status(job_id)
+
+    @routes.post("/jobs/{job_id}/{action}", response_model=ImportJob)
+    def job_action(job_id: str, action: Literal["pause", "resume", "cancel"]):
+        return runner.change(job_id, action)
+
+    @routes.get("/jobs/{job_id}/media", response_model=MediaPage)
+    def job_media(
+        job_id: str,
+        after: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    ):
+        rows = runner.list_media(job_id, after, limit + 1)
+        return {
+            "items": rows[:limit],
+            "next_after": rows[limit - 1]["id"] if len(rows) > limit else None,
+        }
+
+    @routes.get("/search", response_model=list[Evidence])
+    def find(
+        q: Annotated[str, Query(min_length=1, max_length=500)],
+        creator: Annotated[str | None, Query(max_length=31)] = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 10,
+        source_kind: Literal["caption", "transcript", "ocr"] | None = None,
+    ):
+        return search(store.database, q, creator, limit, source_kind)
+
+    @routes.get("/evidence/{evidence_id}", response_model=Evidence)
+    def evidence(evidence_id: str):
+        return resolve_evidence(store, evidence_id)
+
+    @routes.get("/creators", response_model=CreatorPage)
+    def creator_list(
+        after: Annotated[str, Query(max_length=30)] = "",
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    ):
+        rows = creators(store, after, limit + 1)
+        return {
+            "items": rows[:limit],
+            "next_after": rows[limit - 1]["creator"] if len(rows) > limit else None,
+        }
+
+    app.include_router(routes)
+    return app
