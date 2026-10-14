@@ -56,9 +56,9 @@ def queue(client, bundle):
     return result.json()["id"]
 
 
-def client_for(store, runner=None):
+def client_for(store, runner=None, enrichment=None):
     return TestClient(
-        create_app(store, TOKEN, "test-launch", runner=runner),
+        create_app(store, TOKEN, "test-launch", runner=runner, enrichment=enrichment),
         base_url="http://127.0.0.1",
         headers={"Authorization": f"Bearer {TOKEN}"},
     )
