@@ -7,10 +7,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from .archive import run_import
+from .embeddings import prepare_retrieval
+from .enrichment import Enrichment
 from .jobs import JobRunner, workspace_writer
 from .media import prepare_media
 from .retrieval import Retrieval, Scope
 from .store import Store
+from .tags import tag_batch
 
 
 def format_timestamp(milliseconds: int) -> str:
@@ -60,6 +63,13 @@ def main() -> None:
         "prepare-media", help="Download the pinned offline Whisper and OCR data."
     )
     setup.add_argument("--ocr-only", action="store_true")
+    commands.add_parser(
+        "prepare-retrieval", help="Download the pinned offline search model."
+    )
+    indexer = commands.add_parser(
+        "index", help="Update derived tags and search vectors in a closed workspace."
+    )
+    indexer.add_argument("--tags-only", action="store_true")
     args = parser.parse_args()
     store = Store(args.db)
 
@@ -76,6 +86,25 @@ def main() -> None:
             return
         if args.command == "prepare-media":
             prepare_media(store.database.parent / "models", ocr_only=args.ocr_only)
+            return
+        if args.command == "prepare-retrieval":
+            prepare_retrieval(store.database.parent / "models")
+            return
+        if args.command == "index":
+            with workspace_writer(store):
+                store.initialize()
+                derived = Enrichment(store)
+                while tag_batch(store):
+                    pass
+                if not args.tags_only:
+                    key = derived.model.identity()
+                    derived.vectors.recover()
+                    while derived.embed_batch(key):
+                        pass
+                    derived.vectors.build(key)
+                    while derived.prune(key):
+                        pass
+                print(json.dumps(derived.status()))
             return
         if args.command in {"job", "import"}:
             show_job(args, store, parser)
