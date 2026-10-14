@@ -1,9 +1,12 @@
+import sqlite3
 import subprocess
 import sys
 import time
+from threading import Event
 
 import pytest
 from test_backend import (
+    ControlledMedia,
     client_for,
     post,
     queue,
@@ -13,7 +16,10 @@ from test_backend import (
 
 from peitho.embeddings import DIMENSIONS, ModelUnavailable, Window
 from peitho.enrichment import EMBED_BATCH, Enrichment
-from peitho.store import Passage, Store, add_passages, post_identity
+from peitho.jobs import JobRunner
+from peitho.retrieval import Retrieval, Scope
+from peitho.store import SCHEMA, Passage, Store, add_passages, post_identity
+from peitho.tags import MAX_EVIDENCE, MAX_TAGS, read_tags, tag_batch
 
 
 def wait_for(client, predicate):
@@ -325,3 +331,235 @@ def test_damaged_model_files_fail_search_gracefully(tmp_path, monkeypatch):
         )
         hybrid = client.get("/v1/search", params={"q": "sunscreen", "mode": "hybrid"})
         assert hybrid.json()[0]["source_id"] == "test"
+
+
+def test_keyword_and_new_imports_continue_during_embedding_inference(tmp_path):
+    pytest.importorskip("numpy")
+    store = Store(tmp_path / "archive.sqlite3")
+    model = FakeModel()
+    entered, release = Event(), Event()
+
+    def during_inference():
+        entered.set()
+        if not release.wait(10):
+            raise RuntimeError("Test did not release the embedding worker")
+
+    model.before_write = during_inference
+    with client_for(store, enrichment=Enrichment(store, model)) as client:
+        bundle = write_bundle(tmp_path, [post("first", caption="Sunscreen trial")])
+        try:
+            assert wait_job(client, queue(client, bundle))["status"] == "completed"
+            assert entered.wait(5)
+            response = client.get(
+                "/v1/search", params={"q": "sunscreen", "mode": "keyword"}
+            )
+            assert response.json()[0]["source_id"] == "first"
+            assert client.get("/v1/retrieval/status").json()["passages_pending"] == 1
+            later = write_bundle(
+                tmp_path, [post("later", caption="Airfare plans")], name="later.json"
+            )
+            assert wait_job(client, queue(client, later))["status"] == "completed"
+            assert (
+                client.get("/v1/search", params={"q": "airfare"}).json()[0]["source_id"]
+                == "later"
+            )
+        finally:
+            model.before_write = None
+            release.set()
+        wait_for(
+            client,
+            lambda status: status["passages_pending"] == 0 and status["vectors"] == 2,
+        )
+
+
+def test_v1_migration_and_interrupted_window_checkpoint(tmp_path):
+    pytest.importorskip("numpy")
+    store = Store(tmp_path / "old.sqlite3")
+    text = "many " + "a" * 125
+    with store.connect() as db:
+        db.executescript(SCHEMA + "PRAGMA user_version=1;")
+        key = insert_post(db, "sample", "legacy", [Passage("caption", text)])
+        evidence_id = db.execute("SELECT public_id FROM passages").fetchone()[0]
+    store.initialize()
+    with sqlite3.connect(next(tmp_path.glob("old.sqlite3.v1-*.bak"))) as backup:
+        assert backup.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert (
+            backup.execute("SELECT public_id FROM passages").fetchone()[0]
+            == evidence_id
+        )
+    assert tag_batch(store) == 1
+    worker = Enrichment(store, FakeModel())
+    assert worker.embed_batch(worker.model.identity()) == 1
+    assert worker.status()["vectors"] == EMBED_BATCH
+    assert worker.status()["passages_pending"] == 1
+    restarted = Enrichment(Store(store.database), FakeModel())
+    assert restarted.embed_batch(restarted.model.identity()) == 1
+    assert restarted.embed_batch(restarted.model.identity()) == 0
+    assert restarted.status()["vectors"] == EMBED_BATCH + 3
+    row = Retrieval(store, restarted).find("sunscreen", mode="semantic")[0]
+    assert (row["post_id"], row["evidence_id"]) == (key, evidence_id)
+    restarted.model.key = "fixture-v2"
+    assert restarted.status()["passages_pending"] == 1
+    assert restarted.embed_batch(restarted.model.identity()) == 1
+    assert restarted.status()["vectors"] == EMBED_BATCH
+    assert restarted.prune(restarted.model.identity()) == EMBED_BATCH + 3
+    assert restarted.prune(restarted.model.identity()) == 0
+
+
+def test_replaced_passage_during_embedding_cannot_commit_stale_vector(tmp_path):
+    pytest.importorskip("numpy")
+    store = Store(tmp_path / "race.sqlite3")
+    store.initialize()
+    with store.connect() as db:
+        key = insert_post(db, "sample", "race", [Passage("caption", "old sunscreen")])
+    model = FakeModel()
+    worker = Enrichment(store, model)
+
+    def replace():
+        with store.connect() as db:
+            post_id = db.execute(
+                "SELECT id FROM posts WHERE public_id=?", (key,)
+            ).fetchone()[0]
+            db.execute("DELETE FROM passages WHERE post_id=?", (post_id,))
+            add_passages(
+                db, post_id, key, "provided", [Passage("caption", "new airfare")]
+            )
+        model.before_write = None
+
+    model.before_write = replace
+    assert worker.embed_batch(model.identity()) == 1
+    assert worker.status()["vectors"] == 0
+    assert worker.embed_batch(model.identity()) == 1
+    assert (
+        Retrieval(store, worker).find("sunscreen", mode="semantic")[0]["text"]
+        == "new airfare"
+    )
+
+
+def test_native_index_generation_tail_and_rollback(tmp_path):
+    pytest.importorskip("numpy")
+    pytest.importorskip("turbovec")
+    store = Store(tmp_path / "native.sqlite3")
+    store.initialize()
+    with store.connect() as db:
+        insert_post(db, "studio", "legacy", [Passage("caption", "garden")])
+    worker = Enrichment(store, FakeModel())
+    key = worker.model.identity()
+    assert worker.embed_batch(key) == 1
+    first = worker.vectors.build(key, force=True)
+    with store.connect() as db:
+        tail = insert_post(db, "studio", "tail", [Passage("caption", "sunscreen")])
+    assert worker.embed_batch(key) == 1
+    find = Retrieval(store, worker).find
+    assert find("sunscreen", mode="semantic", limit=1)[0]["post_id"] == tail
+    assert worker.vectors.build(key, force=True, interrupted=lambda: True) is None
+    assert worker.vectors.cached_name == first["name"]
+    second = worker.vectors.build(key, force=True)
+    assert second["vectors"] == 2
+    (store.work / second["name"]).write_bytes(b"invalid native index fixture")
+    restarted = Enrichment(store, FakeModel())
+    assert (
+        Retrieval(store, restarted).find("sunscreen", mode="semantic", limit=1)[0][
+            "post_id"
+        ]
+        == tail
+    )
+    assert restarted.vectors.cached_name == first["name"]
+    repaired = restarted.vectors.build(key, force=True)
+    with store.connect(read_only=True) as db:
+        assert [
+            row["name"]
+            for row in db.execute("SELECT name FROM vector_generations ORDER BY slot")
+        ] == [repaired["name"], first["name"]]
+    assert not (store.work / second["name"]).exists()
+    (store.work / repaired["name"]).write_bytes(b"bad replacement")
+    (store.work / first["name"]).write_bytes(b"also corrupt")
+    exact = Enrichment(store, FakeModel())
+    assert (
+        Retrieval(store, exact).find("sunscreen", mode="semantic", limit=1)[0][
+            "post_id"
+        ]
+        == tail
+    )
+    assert exact.vectors.cached_name is None
+    with store.connect() as db:
+        db.execute("DELETE FROM posts WHERE public_id=?", (tail,))
+    assert (
+        find("sunscreen", mode="semantic", scope=Scope(creator="studio"))[0][
+            "source_id"
+        ]
+        == "legacy"
+    )
+
+
+def test_noisy_tags_stay_bounded_and_preserve_late_topic_evidence(tmp_path):
+    store = Store(tmp_path / "archive.sqlite3")
+    store.initialize()
+    noisy = "#Cafe\u0301 @example.org " + " ".join(f"#noise{i}" for i in range(50))
+    text = "☀️ This sunscreen is fragrance-free."
+    with store.connect() as db:
+        key = insert_post(
+            db,
+            "studio",
+            "test",
+            [Passage("caption", noisy)]
+            + [Passage("transcript", text, index * 1000) for index in range(10)],
+        )
+    assert tag_batch(store) == 1
+    tags = {tag["id"]: tag for tag in read_tags(store, key)["tags"]}
+    assert len(tags) <= MAX_TAGS
+    assert {
+        "hashtag:cafe",
+        "account:example.org",
+        "topic:sunscreen",
+        "topic:fragrance-free",
+    } <= tags.keys()
+    assert tags["hashtag:cafe"]["evidence"][0]["quote"] == "#Cafe\u0301"
+    offsets = tags["topic:fragrance-free"]["evidence"]
+    assert len(offsets) == MAX_EVIDENCE
+    assert all(
+        text[item["start_char"] : item["end_char"]] == "fragrance-free"
+        for item in offsets
+    )
+
+
+def test_extracted_tag_disappears_while_replacement_media_is_processing(tmp_path):
+    store = Store(tmp_path / "archive.sqlite3")
+    engine = ControlledMedia()
+    runner = JobRunner(store, engine)
+    path = tmp_path / "slide.png"
+    path.write_bytes(b"paid partnership")
+    bundle = write_bundle(
+        tmp_path,
+        [post("slide", caption="Review", media=[{"kind": "image", "path": path.name}])],
+    )
+    with client_for(store, runner, Enrichment(store, MissingModel())) as client:
+        engine.allow.set()
+        assert wait_job(client, queue(client, bundle))["status"] == "completed"
+        wait_for(client, lambda value: value["tags_pending"] == 0)
+        response = client.get(
+            "/v1/search",
+            params={"q": "partnership", "tag": "topic:sponsorship-disclosure"},
+        )
+        assert response.json()[0]["source_kind"] == "ocr"
+        citation = response.json()[0]["evidence_id"]
+        engine.started.clear()
+        engine.allow.clear()
+        path.write_bytes(b"travel itinerary")
+        job = queue(client, bundle)
+        try:
+            assert engine.started.wait(10)
+            assert client.get(f"/v1/evidence/{citation}").status_code == 404
+            assert (
+                client.get(
+                    "/v1/search", params={"tag": "topic:sponsorship-disclosure"}
+                ).json()
+                == []
+            )
+        finally:
+            engine.allow.set()
+        assert wait_job(client, job)["status"] == "completed"
+        wait_for(client, lambda value: value["tags_pending"] == 0)
+        assert client.get(
+            "/v1/search", params={"q": "itinerary", "tag": "topic:travel"}
+        ).json()
