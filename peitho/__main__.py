@@ -1,7 +1,9 @@
 import argparse
 import json
+import os
 import sqlite3
 from pathlib import Path
+from uuid import uuid4
 
 from .archive import run_import, search
 from .jobs import JobRunner, workspace_writer
@@ -40,6 +42,10 @@ def main() -> None:
         default="status",
         nargs="?",
     )
+    sidecar = commands.add_parser(
+        "serve", help="Start the authenticated local sidecar on an ephemeral port."
+    )
+    sidecar.add_argument("--parent-pipe", action="store_true", help=argparse.SUPPRESS)
     setup = commands.add_parser(
         "prepare-media", help="Download the pinned offline Whisper and OCR data."
     )
@@ -48,6 +54,16 @@ def main() -> None:
     store = Store(args.db)
 
     try:
+        if args.command == "serve":
+            from .api import serve
+
+            serve(
+                store,
+                os.environ.get("PEITHO_API_TOKEN", ""),
+                os.environ.get("PEITHO_LAUNCH_ID") or uuid4().hex,
+                parent_pipe=args.parent_pipe,
+            )
+            return
         if args.command == "prepare-media":
             prepare_media(store.database.parent / "models", ocr_only=args.ocr_only)
             return

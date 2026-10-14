@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import json
 import os
+import socket
 import sqlite3
+import sys
 from contextlib import asynccontextmanager
 from hmac import compare_digest
 from pathlib import Path
+from threading import Thread
 from typing import Annotated, Literal
 
+import uvicorn
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -267,3 +272,47 @@ def create_app(
 
     app.include_router(routes)
     return app
+
+
+def serve(store: Store, token: str, launch_id: str, *, parent_pipe: bool) -> None:
+    class Sidecar(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started:
+                print(
+                    json.dumps(
+                        {
+                            "event": "ready",
+                            "service": "peitho",
+                            "api_version": API_VERSION,
+                            "launch_id": launch_id,
+                            "port": listener.getsockname()[1],
+                            "pid": os.getpid(),
+                        }
+                    ),
+                    flush=True,
+                )
+
+    app = create_app(store, token, launch_id)
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        log_level="warning",
+        access_log=False,
+        proxy_headers=False,
+        lifespan="on",
+    )
+    server = Sidecar(config)
+
+    def watch_parent():
+        sys.stdin.readline()
+        server.should_exit = True
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(128)
+        if parent_pipe:
+            Thread(target=watch_parent, daemon=True, name="peitho-parent").start()
+        server.run(sockets=[listener])
+    if not server.started:
+        raise RuntimeError("Peitho sidecar failed to start")
