@@ -2,12 +2,14 @@ import argparse
 import json
 import os
 import sqlite3
+from datetime import date
 from pathlib import Path
 from uuid import uuid4
 
-from .archive import run_import, search
+from .archive import run_import
 from .jobs import JobRunner, workspace_writer
 from .media import prepare_media
+from .retrieval import Retrieval, Scope
 from .store import Store
 
 
@@ -29,10 +31,18 @@ def main() -> None:
     finder = commands.add_parser(
         "search", help="Find matching captions, transcripts, and image text."
     )
-    finder.add_argument("query")
+    finder.add_argument("query", nargs="?", default="")
     finder.add_argument("--creator", help="Limit results to one creator handle.")
     finder.add_argument("--limit", type=int, default=10)
     finder.add_argument("--source", choices=("caption", "transcript", "ocr"))
+    finder.add_argument(
+        "--mode", choices=("keyword", "semantic", "hybrid"), default="keyword"
+    )
+    finder.add_argument("--tag", help="Limit results to a normalized post tag ID.")
+    finder.add_argument("--from", dest="start", type=date.fromisoformat)
+    finder.add_argument("--to", dest="end", type=date.fromisoformat)
+    finder.add_argument("--post-type")
+    finder.add_argument("--language")
     finder.add_argument("--json", action="store_true")
     job = commands.add_parser("job", help="Inspect or control a persisted import.")
     job.add_argument("id")
@@ -70,8 +80,17 @@ def main() -> None:
         if args.command in {"job", "import"}:
             show_job(args, store, parser)
             return
-        results = search(
-            store.database, args.query, args.creator, args.limit, args.source
+        scope = Scope(
+            creator=args.creator,
+            source_kind=args.source,
+            tag=args.tag,
+            start=args.start,
+            end=args.end,
+            post_type=args.post_type,
+            language=args.language,
+        )
+        results = Retrieval(store).find(
+            args.query, mode=args.mode, limit=args.limit, scope=scope
         )
     except (
         ImportError,
