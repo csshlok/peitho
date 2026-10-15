@@ -1,0 +1,47 @@
+const assert = require('node:assert/strict');
+const { mkdtemp, realpath, rm } = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const { setTimeout: delay } = require('node:timers/promises');
+const { startSidecar } = require('./sidecar.cjs');
+
+const root = path.resolve(__dirname, '..');
+const python = process.env.PEITHO_TEST_PYTHON || path.join(root, '.venv',
+  process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+
+test('the Electron main launcher verifies identity, imports, and stops the sidecar', async () => {
+  const temporaryRoot = await realpath(os.tmpdir());
+  const workspace = await realpath(await mkdtemp(path.join(temporaryRoot, 'peitho-launch-')));
+  assert.equal(path.dirname(workspace), temporaryRoot);
+  assert.ok(path.basename(workspace).startsWith('peitho-launch-'));
+  const database = path.join(workspace, 'archive.sqlite3');
+  const sidecar = await startSidecar({ command: python, database, cwd: root });
+  try {
+    const identity = await (await sidecar.request('/v1/system/identity')).json();
+    assert.equal(identity.api_version, 1);
+    assert.equal(identity.archive_ready, true);
+    const rival = startSidecar({ command: python, database, cwd: root });
+    await assert.rejects(rival, /already open for writing/);
+    const imported = await sidecar.request('/v1/imports', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ manifest: path.join(root, 'examples/demo-creator.json') }),
+    });
+    assert.equal(imported.status, 202);
+    let job = await imported.json();
+    const limit = Date.now() + 10_000;
+    while (job.status !== 'completed' && Date.now() < limit) {
+      await delay(40);
+      job = await (await sidecar.request(`/v1/jobs/${job.id}`)).json();
+    }
+    assert.equal(job.status, 'completed');
+    const evidence = await (await sidecar.request('/v1/search?q=Valeora')).json();
+    assert.equal(evidence.length, 2);
+    assert.ok(evidence.some((item) => item.start_ms === 12_400 && item.evidence_id));
+  } finally {
+    await sidecar.stop();
+    const exit = await sidecar.exited;
+    await rm(workspace, { recursive: true, force: true });
+    assert.equal(exit.code, 0);
+  }
+});
