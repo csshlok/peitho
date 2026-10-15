@@ -38,6 +38,17 @@ test('the Electron main launcher verifies identity, imports, and stops the sidec
     const evidence = await (await sidecar.request('/v1/search?q=Valeora')).json();
     assert.equal(evidence.length, 2);
     assert.ok(evidence.some((item) => item.start_ms === 12_400 && item.evidence_id));
+    let status;
+    while (Date.now() < limit) {
+      status = await (await sidecar.request('/v1/retrieval/status')).json();
+      if (status.tags_pending === 0) break;
+      await delay(40);
+    }
+    assert.equal(status?.tags_pending, 0);
+    const tagged = await (await sidecar.request('/v1/search?tag=topic:sponsorship-disclosure')).json();
+    assert.equal(tagged.length, 1);
+    const tags = await (await sidecar.request(`/v1/posts/${tagged[0].post_id}/tags`)).json();
+    assert.ok(tags.tags.some((item) => item.evidence.some((source) => source.quote === 'Paid partnership')));
   } finally {
     await sidecar.stop();
     const exit = await sidecar.exited;
