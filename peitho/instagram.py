@@ -220,3 +220,65 @@ class PublicInstagram:
     def check(interrupted):
         if interrupted():
             raise MediaInterrupted
+
+
+class Page(HTMLParser):
+    def __init__(self, text):
+        super().__init__()
+        self.in_script = False
+        self.links = []
+        self.payloads = []
+        self.feed(text)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self.in_script = True
+        elif tag == "a" and (href := dict(attrs).get("href")):
+            self.links.append(href)
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.in_script = False
+
+    def handle_data(self, data):
+        if self.in_script and data.lstrip().startswith(("{", "[")):
+            try:
+                self.payloads.append(json.loads(data))
+            except (ValueError, RecursionError):
+                pass
+
+    def posts(self, handle):
+        links = {}
+        for href in self.links:
+            try:
+                url = urljoin(ORIGIN, href)
+            except ValueError:
+                continue
+            if https_host(url) not in HOSTS:
+                continue
+            post = LINK.fullmatch(urlsplit(url).path)
+            if post and (post["owner"] is None or post["owner"].lower() == handle):
+                links.setdefault(post["code"], post["kind"])
+        return links
+
+    def post(self, code, handle):
+        stack = list(self.payloads)
+        while stack:
+            item = stack.pop()
+            if isinstance(item, dict):
+                if item.get("code") == code and "taken_at" in item:
+                    owner = item.get("user")
+                    username = (
+                        owner.get("username") if isinstance(owner, dict) else None
+                    )
+                    if (
+                        isinstance(username, str)
+                        and username.lower() == handle
+                        and owner.get("is_private") is not True
+                    ):
+                        return item
+                stack.extend(item.values())
+            elif isinstance(item, list):
+                stack.extend(item)
+        return None
