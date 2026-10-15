@@ -101,3 +101,122 @@ def public_page(url):
     except ValueError:
         return False
     return True
+
+
+class PublicRedirects(HTTPRedirectHandler):
+    max_redirections = 3
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check = media_host if media_host(req.full_url) else public_page
+        if not check(newurl):
+            fp.close()
+            raise InstagramError(
+                "instagram_unavailable",
+                "Instagram did not return an anonymously accessible page or media file.",
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class PublicInstagram:
+    def __init__(self):
+        self.opener = build_opener(PublicRedirects())
+
+    def open(self, url, accept):
+        try:
+            return self.opener.open(
+                Request(url, headers={"Accept": accept, "User-Agent": "Peitho/0.1"}),
+                timeout=10,
+            )
+        except HTTPError as error:
+            error.close()
+            if error.code == 429:
+                raise InstagramError(
+                    "instagram_rate_limited",
+                    "Instagram is rate limiting requests. Resume later.",
+                    retryable=True,
+                ) from error
+            if error.code in (401, 403, 404):
+                raise InstagramError(
+                    "instagram_unavailable",
+                    "The Instagram page or media is unavailable without signing in.",
+                ) from error
+            raise InstagramError(
+                "instagram_http_error",
+                "Instagram did not return the requested content.",
+                retryable=error.code >= 500,
+            ) from error
+        except (URLError, TimeoutError, OSError) as error:
+            raise InstagramError(
+                "instagram_network_error",
+                "The public Instagram request could not be completed.",
+                retryable=True,
+            ) from error
+
+    def page(self, url, interrupted):
+        if not public_page(url):
+            raise ValueError("Invalid public Instagram page URL.")
+        self.check(interrupted)
+        with self.open(url, "text/html") as response:
+            chunks = bytearray()
+            try:
+                while chunk := response.read(128 * 1024):
+                    self.check(interrupted)
+                    chunks.extend(chunk)
+                    if len(chunks) > PAGE_LIMIT:
+                        raise InstagramError(
+                            "instagram_page_limit",
+                            "The public Instagram page exceeds the import limit.",
+                        )
+            except (OSError, IncompleteRead) as error:
+                raise InstagramError(
+                    "instagram_network_error",
+                    "The public Instagram page could not be read.",
+                    retryable=True,
+                ) from error
+        return chunks.decode("utf-8", "replace")
+
+    def download(self, url, stem, kind, budget, interrupted):
+        if not media_host(url) or budget <= 0:
+            return None, 0
+        self.check(interrupted)
+        content_types = VIDEO_TYPES if kind == "video" else IMAGE_TYPES
+        limit = min(FILE_LIMIT, budget)
+        partial = stem.with_suffix(".part")
+        try:
+            with self.open(
+                url, "video/mp4" if kind == "video" else "image/*"
+            ) as response:
+                suffix = content_types.get(response.headers.get_content_type())
+                length = response.headers.get("Content-Length", "")
+                if suffix is None or (length.isdecimal() and int(length) > limit):
+                    return None, 0
+                target = stem.with_suffix(suffix)
+                size = 0
+                with partial.open("wb") as out:
+                    while True:
+                        try:
+                            chunk = response.read(256 * 1024)
+                        except (OSError, IncompleteRead):
+                            return None, 0
+                        if not chunk:
+                            break
+                        self.check(interrupted)
+                        size += len(chunk)
+                        if size > limit:
+                            return None, 0
+                        out.write(chunk)
+                if not size or (length.isdecimal() and size != int(length)):
+                    return None, 0
+                partial.replace(target)
+                return target.name, size
+        except InstagramError as error:
+            if error.code == "instagram_rate_limited":
+                raise
+            return None, 0
+        finally:
+            partial.unlink(missing_ok=True)
+
+    @staticmethod
+    def check(interrupted):
+        if interrupted():
+            raise MediaInterrupted
