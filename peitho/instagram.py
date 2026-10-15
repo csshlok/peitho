@@ -282,3 +282,79 @@ class Page(HTMLParser):
             elif isinstance(item, list):
                 stack.extend(item)
         return None
+
+
+def attachments(node):
+    if node.get("media_type") == 8:
+        children = node.get("carousel_media")
+        return (
+            [
+                media_item(child, index)
+                for index, child in enumerate(children[:30], 1)
+                if isinstance(child, dict)
+            ]
+            if isinstance(children, list)
+            else []
+        )
+    return [media_item(node, None)]
+
+
+def media_item(node, slide):
+    kind = "video" if node.get("media_type") == 2 else "image"
+    if kind == "video":
+        candidates = node.get("video_versions")
+    else:
+        images = node.get("image_versions2")
+        candidates = images.get("candidates") if isinstance(images, dict) else None
+    url = (
+        next(
+            (
+                item["url"]
+                for item in candidates
+                if isinstance(item, dict) and media_host(item.get("url"))
+            ),
+            None,
+        )
+        if isinstance(candidates, list)
+        else None
+    )
+    return kind, slide, url
+
+
+def normalize_post(node, kind, code):
+    taken = node.get("taken_at")
+    if (
+        type(taken) is not int
+        or taken <= 0
+        or not isinstance(node.get("caption"), (dict, type(None)))
+        or "caption" not in node
+    ):
+        return None
+    try:
+        published = datetime.fromtimestamp(taken, UTC).date()
+    except (ValueError, OverflowError, OSError):
+        return None
+    caption = (node["caption"] or {}).get("text", "")
+    if not isinstance(caption, str):
+        return None
+    media_type = node.get("media_type")
+    if type(media_type) is not int:
+        return None
+    post_type = {
+        1: "image",
+        2: "reel" if kind == "reel" else "video",
+        8: "carousel",
+    }.get(media_type)
+    if post_type is None:
+        return None
+    try:
+        return Post(
+            id=code,
+            published_on=published,
+            permalink=f"{ORIGIN}/{kind}/{code}/",
+            post_type=post_type,
+            caption=caption,
+            paid_partnership=node.get("is_paid_partnership") is True,
+        )
+    except ValidationError:
+        return None
