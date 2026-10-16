@@ -184,6 +184,11 @@ class JobRunner:
                 if row["media_summary"]
                 else self.media_counts(connection, job_id)
             )
+            source = None
+            if connection.execute("PRAGMA user_version").fetchone()[0] >= 4:
+                source = connection.execute(
+                    "SELECT coverage FROM instagram_imports WHERE job_id=?", (job_id,)
+                ).fetchone()
         response = {
             key: row[key]
             for key in (
@@ -200,6 +205,8 @@ class JobRunner:
                 "updated_at",
             )
         }
+        if source and source["coverage"]:
+            response["source"] = json.loads(source["coverage"])
         return {**response, "media": counts}
 
     def list_media(self, job_id: str, after: int, limit: int) -> list[dict]:
@@ -350,6 +357,7 @@ class JobRunner:
                     (now(), job["id"]),
                 )
         handler = {
+            "fetch": self.fetch_instagram,
             "validate": self.validate,
             "publish": self.publish,
             "media": self.process_media,
@@ -359,6 +367,17 @@ class JobRunner:
         except MediaInterrupted:
             # The next step or process startup applies any persisted cancel/pause request.
             pass
+        except InstagramError as error:
+            with self.store.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if not self.apply_action(connection, job["id"]):
+                    self.finish(
+                        connection,
+                        job["id"],
+                        "blocked" if error.retryable else "failed",
+                        error.code,
+                        str(error),
+                    )
         except (ValueError, OSError, sqlite3.IntegrityError) as error:
             code = "invalid_manifest" if job["stage"] == "validate" else "archive_error"
             detail = (
@@ -371,6 +390,39 @@ class JobRunner:
                 if not self.apply_action(connection, job["id"]):
                     self.finish(connection, job["id"], "failed", code, detail)
         return True
+
+    def fetch_instagram(self, job):
+        with self.store.connect(read_only=True) as connection:
+            source = connection.execute(
+                "SELECT * FROM instagram_imports WHERE job_id=?", (job["id"],)
+            ).fetchone()
+        folder = Path(job["manifest"]).parent
+        folder.mkdir(exist_ok=True)
+        if folder.resolve() != folder:
+            raise ValueError(
+                "The Instagram staging folder must stay inside the workspace."
+            )
+        interrupted = self.interrupted(job["id"])
+        coverage = collect(
+            self.instagram,
+            job["creator"],
+            folder,
+            source["post_limit"],
+            source["download_media"],
+            interrupted,
+        )
+        with self.store.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if self.apply_action(connection, job["id"]):
+                return
+            connection.execute(
+                "UPDATE instagram_imports SET coverage=? WHERE job_id=?",
+                (json.dumps(coverage), job["id"]),
+            )
+            connection.execute(
+                "UPDATE jobs SET stage='validate', updated_at=? WHERE id=?",
+                (now(), job["id"]),
+            )
 
     def interrupted(self, job_id: str):
         next_check = 0.0
