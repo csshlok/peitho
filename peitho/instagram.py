@@ -358,3 +358,96 @@ def normalize_post(node, kind, code):
         )
     except ValidationError:
         return None
+
+
+def collect(client, handle, folder, limit, download_media, interrupted):
+    """Stage a bounded public-page snapshot for the existing manifest processor."""
+    manifest = folder / "profile.jsonl"
+    summary = folder / "coverage.json"
+    if manifest.is_file():
+        return json.loads(summary.read_text(encoding="utf-8"))
+    for staged in folder.iterdir():
+        if staged.is_file() or staged.is_symlink():
+            staged.unlink()
+    deadline = time.monotonic() + 180
+    links = Page(client.page(f"{ORIGIN}/{handle}/", interrupted)).posts(handle)
+    if not links:
+        raise InstagramError(
+            "instagram_no_visible_posts",
+            "The public profile page exposed no post links. The account may be empty or unavailable.",
+        )
+    posts = []
+    downloaded = missing = 0
+    budget = JOB_MEDIA_LIMIT
+    stop_reason = None
+    for code, kind in list(links.items())[:limit]:
+        if time.monotonic() >= deadline:
+            stop_reason = "time_limit"
+            break
+        try:
+            page = Page(client.page(f"{ORIGIN}/{kind}/{code}/", interrupted))
+        except InstagramError as error:
+            if error.code == "instagram_rate_limited":
+                if not posts:
+                    raise
+                stop_reason = "rate_limited"
+                break
+            if error.code != "instagram_unavailable" and not posts:
+                raise
+            continue
+        if (node := page.post(code, handle)) is None or (
+            post := normalize_post(node, kind, code)
+        ) is None:
+            continue
+        items = []
+        for media_kind, slide, url in attachments(node):
+            path = None
+            if (
+                download_media
+                and url
+                and not stop_reason
+                and time.monotonic() < deadline
+            ):
+                try:
+                    path, size = client.download(
+                        url,
+                        folder / f"{code}-{slide or 0}",
+                        media_kind,
+                        budget,
+                        interrupted,
+                    )
+                except InstagramError as error:
+                    if error.code != "instagram_rate_limited":
+                        raise
+                    stop_reason = "rate_limited"
+                else:
+                    budget -= size
+            downloaded += bool(path)
+            missing += not path
+            items.append({"kind": media_kind, "slide": slide, "path": path})
+        posts.append(Post.model_validate({**post.model_dump(), "media": items}))
+        if stop_reason:
+            break
+    if not posts:
+        raise InstagramError(
+            "instagram_no_public_metadata",
+            "The visible links did not expose dated posts owned by the selected profile.",
+        )
+    stats = {
+        "kind": "instagram_public",
+        "profile": f"{ORIGIN}/{handle}/",
+        "visible_links": len(links),
+        "selected_posts": min(limit, len(links)),
+        "collected_posts": len(posts),
+        "downloaded_media": downloaded,
+        "missing_media": missing,
+        "stop_reason": stop_reason,
+    }
+    pending = manifest.with_suffix(".part")
+    with pending.open("w", encoding="utf-8", newline="\n") as output:
+        output.write(Header(creator=handle).model_dump_json() + "\n")
+        for post in posts:
+            output.write(post.model_dump_json() + "\n")
+    summary.write_text(json.dumps(stats), encoding="utf-8")
+    pending.replace(manifest)
+    return stats
