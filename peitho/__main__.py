@@ -37,7 +37,9 @@ def main() -> None:
     finder.add_argument("query", nargs="?", default="")
     finder.add_argument("--creator", help="Limit results to one creator handle.")
     finder.add_argument("--limit", type=int, default=10)
-    finder.add_argument("--source", choices=("caption", "transcript", "ocr"))
+    finder.add_argument(
+        "--source", choices=("caption", "transcript", "ocr", "disclosure")
+    )
     finder.add_argument(
         "--mode", choices=("keyword", "semantic", "hybrid"), default="keyword"
     )
@@ -141,6 +143,7 @@ def main() -> None:
         source = {
             "caption": "Caption",
             "ocr": "On-image text",
+            "disclosure": "Imported partnership label",
             "transcript": "Transcript",
         }[result["source_kind"]]
         if result["slide"] is not None:

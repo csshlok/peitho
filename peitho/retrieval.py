@@ -43,7 +43,7 @@ class Scope:
     def filters(self) -> tuple[str, list]:
         if self.start and self.end and self.start > self.end:
             raise ValueError("start date must be on or before end date")
-        if self.source_kind not in {None, "caption", "transcript", "ocr"}:
+        if self.source_kind not in {None, "caption", "transcript", "ocr", "disclosure"}:
             raise ValueError("invalid source kind")
         if self.post_type not in {None, "text", "image", "video", "reel", "carousel"}:
             raise ValueError("invalid post type")

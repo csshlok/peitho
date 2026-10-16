@@ -60,7 +60,7 @@ class Evidence(BaseModel):
     published_on: str
     permalink: str
     post_type: str | None
-    source_kind: Literal["caption", "transcript", "ocr"]
+    source_kind: Literal["caption", "transcript", "ocr", "disclosure"]
     text: str
     start_ms: int | None
     end_ms: int | None
@@ -320,7 +320,8 @@ def create_app(
         q: Annotated[str, Query(max_length=500)] = "",
         creator: Annotated[str | None, Query(max_length=31)] = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 10,
-        source_kind: Literal["caption", "transcript", "ocr"] | None = None,
+        source_kind: Literal["caption", "transcript", "ocr", "disclosure"]
+        | None = None,
         mode: Literal["keyword", "semantic", "hybrid"] = "keyword",
         tag: Annotated[str | None, Query(max_length=136)] = None,
         start: date | None = None,

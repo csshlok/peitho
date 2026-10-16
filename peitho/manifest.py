@@ -12,6 +12,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     ValidationError,
     field_validator,
     model_validator,
@@ -103,10 +104,22 @@ class Post(BaseModel):
     permalink: str = Field(max_length=4096)
     post_type: Literal["text", "image", "video", "reel", "carousel"] | None = None
     caption: str = Field(default="", max_length=200_000)
+    paid_partnership: StrictBool | str = False
     transcript: list[Transcript] = Field(default_factory=list, max_length=20_000)
     media: list[Attachment] = Field(default_factory=list, max_length=100)
 
     _clean = field_validator("id", "caption")(source_text)
+
+    @field_validator("paid_partnership")
+    @classmethod
+    def validate_partnership(cls, value):
+        if isinstance(value, str):
+            value = source_text(value)
+            if not 1 <= len(value) <= 120:
+                raise ValueError(
+                    "paid_partnership must name a partner with 1 to 120 characters"
+                )
+        return value
 
     @field_validator("permalink")
     @classmethod

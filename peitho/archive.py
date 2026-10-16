@@ -85,7 +85,7 @@ def search(
                 )
             ]
         # A read of a prototype archive can still run before its first writer upgrades it.
-        if source_kind == "ocr":
+        if source_kind in {"ocr", "disclosure"}:
             return []
         return search_legacy(connection, match, creator, source_kind, limit)
 

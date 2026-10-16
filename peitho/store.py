@@ -142,7 +142,9 @@ def add_passages(
                 "ev_"
                 + fingerprint(
                     post_key,
-                    source,
+                    "paid-partnership"
+                    if passage.source_kind == "disclosure"
+                    else source,
                     index,
                     passage.text,
                     passage.start_ms,
@@ -176,6 +178,11 @@ def prepared_passages(post) -> list[Passage]:
         )
         for segment in post.transcript
     )
+    if post.paid_partnership:
+        label = "Paid partnership"
+        if isinstance(post.paid_partnership, str):
+            label += f" with {post.paid_partnership}"
+        passages.append(Passage("disclosure", label))
     return passages
 
 
