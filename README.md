@@ -1,6 +1,6 @@
 # Peitho
 
-Peitho is a local creator archive and evidence search backend. It imports caption and media bundles, transcribes speech, reads text from slides, and returns matching quotes with links and source timestamps. The Python sidecar is designed for an Electron main process to launch and supervise.
+Peitho is a local creator archive and evidence search backend. It imports caption and media bundles, transcribes speech, reads text from slides, and assigns tags with source evidence. Keyword and multilingual semantic search return original text with links and source timestamps. The Python sidecar is designed for an Electron main process to launch and supervise.
 
 ## Run the demo
 
@@ -50,6 +50,24 @@ For large archives use `.jsonl` or `.ndjson`. The first line is the JSON object 
 
 `peitho import` prints the job ID and its final status. Use `peitho job <id> status` to inspect it and `peitho job <id> resume` after installing a missing model or restarting a stopped CLI. A completed job may include individually failed or unavailable attachments. The existing captions stay searchable. The service removes its temporary media copies after a media item finishes and on recovery after a forced stop.
 
+## Tagging and hybrid search
+
+The sidecar tags and indexes committed evidence in the background. Automatic tags cover hashtags, account mentions, and an initial English and Portuguese topic vocabulary. They include exact source offsets. A user can add a custom label or hide an automatic tag. Edits survive reimport under the same creator and post ID.
+
+Prepare the pinned multilingual E5 model once. The download is about 487 MB. Model inference and indexing then run locally. With the sidecar closed, `index` processes existing posts and passages. For setups without the embedding model, `index --tags-only` updates tags.
+
+```powershell
+uv sync --python 3.13 --extra media --extra retrieval
+uv run --no-sync python -m peitho prepare-retrieval
+uv run --no-sync python -m peitho index
+uv run --no-sync python -m peitho search 'What moisturizer did they use in colder weather?' --creator demo_studio --mode hybrid
+uv run --no-sync python -m peitho search --creator demo_studio --tag topic:sponsorship-disclosure
+```
+
+`keyword` is the default. `semantic` ranks passages by meaning, while `hybrid` combines keyword and semantic ranks and returns one passage per post. Hybrid search uses keyword results if the model is unavailable. Explicit semantic search reports the model error. The `matched_span` field uses zero-based Unicode code-point offsets into the original source text when a search result comes from a semantic match. A transcript citation still uses the original segment timing. Semantic matches are evidence candidates for review.
+
+Filter by creator, normalized tag ID, inclusive dates (`--from`, `--to`), source (`--source`), post type (`--post-type`), or known passage language (`--language`). Use a tag alone to browse posts with that tag and matching source evidence. The demo and CLI also run without the retrieval extra for keyword search and tagging.
+
 ## Electron integration
 
 `desktop/sidecar.cjs` exports `startSidecar`. Give it the Python executable, the workspace database path, and the working directory containing the Python package. It creates a per-launch token, starts the sidecar on a random loopback port, verifies the reported process identity, and returns an authenticated request function for Electron main. Call `stop()` to close the sidecar. The rendered app can expose named IPC actions around these operations.
@@ -65,14 +83,19 @@ For large archives use `.jsonl` or `.ndjson`. The first line is the JSON object 
 | `POST /v1/jobs/{id}/{action}` | Pause, resume, or cancel |
 | `GET /v1/jobs/{id}/media` | Paginated attachment outcomes and diagnostics |
 | `GET /v1/creators` | Paginated creator history and media coverage |
-| `GET /v1/search` | Keyword search by `q`, optionally filtered by `creator` or `source_kind` |
+| `GET /v1/search` | Evidence search with `q`, `mode`, `creator`, `source_kind`, `tag`, `start`, `end`, `post_type`, `language`, and `limit` |
 | `GET /v1/evidence/{id}` | Resolve a passage and its citation |
+| `GET /v1/retrieval/status` | Model setup and pending tags, passages, and vectors |
+| `GET /v1/posts/{id}/tags` | Tag status, active tags, source quotes, and hidden IDs |
+| `PUT /v1/posts/{id}/tags` | Replace edits using `add` for custom labels and `hide` for automatic tag IDs |
 
 ## Verify locally
 
 ```powershell
-uv run --no-sync python -m pytest -q -s
-node --test desktop/sidecar.test.cjs
+uv sync --python 3.13 --extra media --extra retrieval --extra gpu
+./scripts/test-backend.ps1
+./scripts/test-backend.ps1 -Cuda -Model
+./scripts/test-backend.ps1 -Scale
 ```
 
-The default suite includes a generated 10,000-post archive, keyword search during ingest, and a forced backend restart. To run the Windows-native media acceptance checks after setup, set `PEITHO_RUN_MEDIA_TESTS=1` before running pytest. Also set `PEITHO_RUN_CUDA_TESTS=1` to exercise an actual NVIDIA run with the GPU dependencies installed.
+The default suite covers the API, CLI, Electron launcher, schema migration, stale evidence, vector and tag recovery, and keyword search during a forced restart in a 10,000-post import. `-Media` adds native CPU speech and OCR checks after media setup. `-Cuda` adds the NVIDIA acceptance test and also runs `-Media`. `-Model` checks the prepared offline E5 model with 20 English and 20 Portuguese queries. `-Scale` runs the on-disk comparison of exact and compressed vector search across 100 creators, 100,000 posts, and one million passages. The synthetic scale fixture uses production-sized vectors and takes several minutes and a few GB of temporary disk. Use `PEITHO_VECTOR_TEST_POSTS` and `PEITHO_VECTOR_TEST_PASSAGES` to set smaller loads.
