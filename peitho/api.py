@@ -23,6 +23,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .archive import creators, resolve_evidence
 from .embeddings import ModelUnavailable
 from .enrichment import Enrichment
+from .instagram import POST_LIMIT
 from .jobs import JobConflict, JobRunner, workspace_writer
 from .questions import Questions
 from .retrieval import Retrieval, Scope
@@ -38,12 +39,29 @@ class ImportRequest(BaseModel):
     manifest: str = Field(min_length=1, max_length=4096)
 
 
+class InstagramRequest(BaseModel, extra="forbid"):
+    profile: str = Field(min_length=1, max_length=4096)
+    limit: int = Field(default=12, ge=1, le=POST_LIMIT, strict=True)
+    download_media: bool = Field(default=True, strict=True)
+
+
+class InstagramCoverage(BaseModel):
+    kind: Literal["instagram_public"]
+    profile: str
+    visible_links: int
+    selected_posts: int
+    collected_posts: int
+    downloaded_media: int
+    missing_media: int
+    stop_reason: Literal["time_limit", "rate_limited"] | None
+
+
 class ImportJob(BaseModel):
     id: str
     status: Literal[
         "queued", "running", "paused", "blocked", "completed", "failed", "cancelled"
     ]
-    stage: Literal["validate", "publish", "media"]
+    stage: Literal["fetch", "validate", "publish", "media"]
     creator: str | None
     total_posts: int
     published_posts: int
@@ -53,6 +71,7 @@ class ImportJob(BaseModel):
     requested_action: str | None
     created_at: str
     updated_at: str
+    source: InstagramCoverage | None = None
 
 
 class Evidence(BaseModel):
@@ -298,18 +317,42 @@ def create_app(
     def models():
         return runner.media.capabilities()
 
-    @routes.post("/imports", status_code=202, response_model=ImportJob)
+    @routes.post(
+        "/imports",
+        status_code=202,
+        response_model=ImportJob,
+        response_model_exclude_unset=True,
+    )
     def new_import(body: ImportRequest):
         manifest = Path(body.manifest)
         if not manifest.is_absolute():
             raise ValueError("manifest must be an absolute local path")
         return runner.status(runner.queue(manifest))
 
-    @routes.get("/jobs/{job_id}", response_model=ImportJob)
+    @routes.post(
+        "/imports/instagram",
+        status_code=202,
+        response_model=ImportJob,
+        response_model_exclude_unset=True,
+    )
+    def instagram_import(body: InstagramRequest):
+        return runner.status(
+            runner.queue_instagram(
+                body.profile, body.limit, download_media=body.download_media
+            )
+        )
+
+    @routes.get(
+        "/jobs/{job_id}", response_model=ImportJob, response_model_exclude_unset=True
+    )
     def job_status(job_id: str):
         return runner.status(job_id)
 
-    @routes.post("/jobs/{job_id}/{action}", response_model=ImportJob)
+    @routes.post(
+        "/jobs/{job_id}/{action}",
+        response_model=ImportJob,
+        response_model_exclude_unset=True,
+    )
     def job_action(job_id: str, action: Literal["pause", "resume", "cancel"]):
         return runner.change(job_id, action)
 
