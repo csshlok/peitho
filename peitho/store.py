@@ -13,8 +13,16 @@ from uuid import uuid4
 from .retrieval_schema import RETRIEVAL_SCHEMA
 from .review_schema import REVIEW_SCHEMA
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 VISIBLE = "(p.media_id IS NULL OR media.status IN ('transcribed','recognized'))"
+INSTAGRAM_SCHEMA = """
+CREATE TABLE instagram_imports (
+    job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+    post_limit INTEGER NOT NULL CHECK (post_limit BETWEEN 1 AND 30),
+    download_media INTEGER NOT NULL CHECK (download_media IN (0,1)),
+    coverage TEXT
+);
+"""
 SCHEMA = """
 CREATE TABLE posts (
     id INTEGER PRIMARY KEY,
@@ -237,7 +245,9 @@ class Store:
                 schema.append(SCHEMA)
             if version < 2:
                 schema.append(RETRIEVAL_SCHEMA)
-            schema.append(REVIEW_SCHEMA)
+            if version < 3:
+                schema.append(REVIEW_SCHEMA)
+            schema.append(INSTAGRAM_SCHEMA)
             connection.executescript("\n".join(schema))
             if legacy:
                 self.migrate_legacy(connection)
