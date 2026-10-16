@@ -1,8 +1,14 @@
+import json
 import re
+from datetime import date
 
+from .answer_model import LocalAnswerModel, Selection
 from .archive import EVIDENCE_FIELDS
-from .citations import cite
-from .store import VISIBLE
+from .citations import cite, evidence_rows
+from .embeddings import ModelUnavailable
+from .manifest import creator_handle, source_text
+from .retrieval import Retrieval, Scope
+from .store import VISIBLE, Store
 from .tags import folded_text
 
 WORD = re.compile(r"[^\W_]+")
@@ -181,3 +187,118 @@ def extract(row, patterns):
         if len(text) <= EXCERPT_CHARS:
             break
     return None
+
+
+def pack(question, excerpts):
+    packet = {"question": question, "excerpts": []}
+    for i, item in enumerate(excerpts, 1):
+        packet["excerpts"].append({"number": i, "quote": item["quote"]})
+        if len(json.dumps(packet, ensure_ascii=False).encode("utf-8")) > PACKET_BYTES:
+            packet["excerpts"].pop()
+            break
+    return json.dumps(packet, ensure_ascii=False), len(packet["excerpts"])
+
+
+class Questions:
+    def __init__(self, store: Store, retrieval: Retrieval, model=None):
+        self.store = store
+        self.retrieval = retrieval
+        self.model = LocalAnswerModel() if model is None else model
+
+    def ask(
+        self,
+        creator: str,
+        question: str,
+        start: date | None = None,
+        end: date | None = None,
+    ):
+        creator = creator_handle(creator)
+        question = source_text(question)
+        if len(question) > 500:
+            raise ValueError("The question must have at most 500 characters.")
+        groups = focus(question)
+        patterns = patterns_for(groups)
+        scope = Scope(creator=creator, start=start, end=end)
+        with self.store.connect(read_only=True) as db:
+            db.execute("BEGIN")
+            if not db.execute(
+                """
+                SELECT 1 FROM posts WHERE creator=? UNION ALL SELECT 1 FROM jobs WHERE creator=? LIMIT 1
+            """,
+                (creator, creator),
+            ).fetchone():
+                raise LookupError("Creator could not be found in the active archive.")
+            lexical = lexical_candidates(db, scope, groups)
+        try:
+            semantic = self.retrieval.find(
+                question, mode="semantic", scope=scope, limit=16
+            )
+        except ModelUnavailable:
+            semantic = []
+        excerpts = []
+        seen = set()
+        for row in (*lexical, *semantic):
+            if row["post_id"] in seen:
+                continue
+            row = {key: value for key, value in row.items() if key != "matched_span"}
+            if excerpt := extract(row, patterns):
+                seen.add(row["post_id"])
+                excerpts.append(excerpt)
+                if len(excerpts) == MAX_EXCERPTS:
+                    break
+
+        packet, size = pack(question, excerpts)
+        choice = self.model.select(packet) if size else None
+        numbers = choice.excerpts if isinstance(choice, Selection) else []
+        valid = (
+            bool(numbers)
+            and len(set(numbers)) == len(numbers)
+            and all(1 <= i <= size for i in numbers)
+        )
+        with self.store.connect(read_only=True) as db:
+            db.execute("BEGIN")
+            stats = coverage(db, creator, scope)
+            current = evidence_rows(
+                db, [item["evidence_id"] for item in excerpts], creator
+            )
+        safe = {}
+        for i, item in enumerate(excerpts, 1):
+            row = current.get(item["evidence_id"])
+            if (
+                not row
+                or (start and row["published_on"] < start.isoformat())
+                or (end and row["published_on"] > end.isoformat())
+            ):
+                continue
+            fresh = cite(row, item["start_char"], item["end_char"])
+            if fresh["quote"] == item["quote"]:
+                safe[i] = fresh
+        generated = valid and all(i in safe for i in numbers)
+        citations = (
+            [safe[i] for i in numbers]
+            if generated
+            else list(safe.values())[:MAX_CLAIMS]
+        )
+        posts = stats["posts"]
+        if citations:
+            state = "supported"
+            summary = f"Found relevant evidence in {len(citations)} of {posts} indexed posts in this date range."
+        elif stats["complete"]:
+            state = "no_match"
+            summary = f"No matching evidence was found in the {posts} indexed posts in this date range."
+        else:
+            state = "insufficient_coverage"
+            summary = f"No matching evidence was found. {stats['searchable_posts']} of {posts} indexed posts in this date range have searchable text, and archive coverage is incomplete."
+        return {
+            "creator": creator,
+            "question": question,
+            "status": state,
+            "summary": summary,
+            "method": "model_selected" if generated else "extractive",
+            "coverage": stats,
+            "claims": [
+                {"text": item["quote"], "evidence_ids": [item["evidence_id"]]}
+                for item in citations
+            ],
+            "citations": citations,
+        }
