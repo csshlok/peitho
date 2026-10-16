@@ -11,6 +11,13 @@ from pathlib import Path
 from threading import Event, Thread
 from uuid import uuid4
 
+from .instagram import (
+    POST_LIMIT,
+    InstagramError,
+    PublicInstagram,
+    collect,
+    profile_handle,
+)
 from .manifest import Post, media_path, prepare_snapshot, read_batch, validation_message
 from .media import Extraction, LocalMedia, MediaError, MediaInterrupted, stage_media
 from .store import Store, add_passages, now
@@ -20,6 +27,7 @@ TERMINAL = {"cancelled", "failed", "completed"}
 LOG = logging.getLogger(__name__)
 SNAPSHOT_NAME = re.compile(r"job-([0-9a-f]{32})\.(jsonl|part)")
 MEDIA_NAME = re.compile(r"media-[0-9a-f]{32}\.[a-z0-9]+")
+INSTAGRAM_NAME = re.compile(r"instagram-([0-9a-f]{32})")
 
 
 class JobConflict(ValueError):
@@ -73,11 +81,14 @@ def workspace_writer(store: Store):
 
 
 class JobRunner:
-    def __init__(self, store: Store, media=None, *, batch_size: int = BATCH_SIZE):
+    def __init__(
+        self, store: Store, media=None, *, batch_size: int = BATCH_SIZE, instagram=None
+    ):
         self.store = store
         self.media = (
             media if media is not None else LocalMedia(store.database.parent / "models")
         )
+        self.instagram = PublicInstagram() if instagram is None else instagram
         self.batch_size = max(1, min(batch_size, BATCH_SIZE))
         self.stopping = Event()
         self.wake = Event()
@@ -133,6 +144,29 @@ class JobRunner:
             connection.execute(
                 "INSERT INTO jobs (id, manifest, created_at, updated_at) VALUES (?, ?, ?, ?)",
                 (job_id, str(source), now(), now()),
+            )
+        self.wake.set()
+        return job_id
+
+    def queue_instagram(
+        self, profile: str, limit: int = 12, *, download_media: bool = True
+    ) -> str:
+        handle = profile_handle(profile)
+        if not 1 <= limit <= POST_LIMIT:
+            raise ValueError(f"Select between 1 and {POST_LIMIT} visible posts.")
+        job_id = uuid4().hex
+        manifest = self.store.work / f"instagram-{job_id}" / "profile.jsonl"
+        with self.store.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO jobs (id, manifest, creator, stage, created_at, updated_at)
+                VALUES (?, ?, ?, 'fetch', ?, ?)
+            """,
+                (job_id, str(manifest), handle, now(), now()),
+            )
+            connection.execute(
+                "INSERT INTO instagram_imports(job_id,post_limit,download_media) VALUES(?,?,?)",
+                (job_id, limit, int(download_media)),
             )
         self.wake.set()
         return job_id
