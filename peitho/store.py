@@ -11,8 +11,9 @@ from threading import Lock
 from uuid import uuid4
 
 from .retrieval_schema import RETRIEVAL_SCHEMA
+from .review_schema import REVIEW_SCHEMA
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 VISIBLE = "(p.media_id IS NULL OR media.status IN ('transcribed','recognized'))"
 SCHEMA = """
 CREATE TABLE posts (
@@ -222,15 +223,17 @@ class Store:
             legacy = {"posts", "evidence"} <= names
             if legacy or version:
                 self.backup(connection, version)
-            if version:
-                connection.executescript(f"BEGIN IMMEDIATE;\n{RETRIEVAL_SCHEMA}")
-            else:
-                rename = "ALTER TABLE posts RENAME TO legacy_posts;" if legacy else ""
-                connection.executescript(
-                    f"BEGIN IMMEDIATE;\n{rename}\n{SCHEMA}\n{RETRIEVAL_SCHEMA}"
-                )
+            schema = ["BEGIN IMMEDIATE;"]
+            if version == 0:
                 if legacy:
-                    self.migrate_legacy(connection)
+                    schema.append("ALTER TABLE posts RENAME TO legacy_posts;")
+                schema.append(SCHEMA)
+            if version < 2:
+                schema.append(RETRIEVAL_SCHEMA)
+            schema.append(REVIEW_SCHEMA)
+            connection.executescript("\n".join(schema))
+            if legacy:
+                self.migrate_legacy(connection)
             connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def backup(self, connection, version: int) -> None:
