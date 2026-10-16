@@ -114,12 +114,36 @@ class JobRunner:
         self.clean_files(live)
 
     def clean_files(self, active_snapshots: set[str]) -> None:
+        with self.store.connect(read_only=True) as connection:
+            active_instagram = {
+                row[0]
+                for row in connection.execute("""
+                    SELECT j.id FROM jobs j JOIN instagram_imports i ON i.job_id=j.id
+                    WHERE j.status IN ('queued','running','paused','blocked')
+                """)
+            }
         for path in self.store.work.iterdir():
             match = SNAPSHOT_NAME.fullmatch(path.name)
             if (match and match[1] not in active_snapshots) or MEDIA_NAME.fullmatch(
                 path.name
             ):
                 remove_temporary(path)
+            instagram = INSTAGRAM_NAME.fullmatch(path.name)
+            if (
+                instagram
+                and instagram[1] not in active_instagram
+                and path.is_dir()
+                and path.resolve() == path
+            ):
+                try:
+                    for entry in path.iterdir():
+                        if entry.is_file() or entry.is_symlink():
+                            remove_temporary(entry)
+                    path.rmdir()
+                except OSError:
+                    LOG.debug(
+                        "A temporary Instagram bundle will be cleaned up again later."
+                    )
 
     def start(self) -> None:
         self.recover()
