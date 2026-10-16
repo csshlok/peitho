@@ -1,6 +1,9 @@
 import re
+import unicodedata
 from dataclasses import dataclass
+from itertools import pairwise
 
+from .citations import cite
 from .tags import folded_text
 
 DETECTOR_VERSION = 1
@@ -74,3 +77,121 @@ class Detector:
             brands,
             re.compile("|".join(form for _, form in sorted(forms, reverse=True))),
         )
+
+    def scan(self, passages):
+        findings = {}
+        for row in passages:
+            text = row["text"]
+            spans = [0, *(item.end() for item in CLAUSE.finditer(text)), len(text)]
+            for start, end in pairwise(spans):
+                clause, positions = folded_text(text[start:end])
+                masked = URL.sub(lambda item: " " * len(item[0]), clause)
+                names = {}
+                for item in self.aliases.finditer(masked):
+                    key = item.lastgroup.split("_", 1)[0]
+                    names.setdefault(key, item)
+                markers = [
+                    (2, item)
+                    for item in DISCLOSURE.finditer(masked)
+                    if not NEGATION.search(
+                        masked[max(0, item.start() - 56) : item.start()]
+                    )
+                ]
+                markers.extend(
+                    (1, item)
+                    for item in COMMERCIAL.finditer(masked)
+                    if not NEGATION.search(
+                        masked[max(0, item.start() - 56) : item.start()]
+                    )
+                    and (len(names) == 1 or item[0] not in BRAND_CONTEXT)
+                )
+                markers.extend(
+                    (1, item)
+                    for url in URL.finditer(clause)
+                    for item in AFFILIATE.finditer(clause, url.start(), url.end())
+                )
+                if (
+                    not markers
+                    and row["source_kind"] == "disclosure"
+                    and clause.strip()
+                ):
+                    markers.append((2, re.search(r"\S(?:.*\S)?", clause)))
+                if markers:
+                    tier, signal = max(markers, key=lambda pair: pair[0])
+                    if len(names) == 1:
+                        group, match = next(iter(names.items()))
+                        left, right = (
+                            min(match.start(), signal.start()),
+                            max(match.end(), signal.end()),
+                        )
+                        if right - left <= 320:
+                            self.record(
+                                findings,
+                                self.brands[group],
+                                tier,
+                                row,
+                                clause,
+                                positions,
+                                start,
+                                left,
+                                right,
+                                signal[0],
+                            )
+                            continue
+                    # A disclosure may be real while the named sponsor remains ambiguous.
+                    self.record(
+                        findings,
+                        {"key": "", "name": None, "role": "unassigned"},
+                        tier,
+                        row,
+                        clause,
+                        positions,
+                        start,
+                        signal.start(),
+                        signal.end(),
+                        signal[0],
+                    )
+                for group, item in names.items():
+                    self.record(
+                        findings,
+                        self.brands[group],
+                        0,
+                        row,
+                        clause,
+                        positions,
+                        start,
+                        item.start(),
+                        item.end(),
+                        None,
+                    )
+        return findings
+
+    @staticmethod
+    def record(
+        findings, brand, tier, row, clause, positions, offset, left, right, signal
+    ):
+        entry = findings.get(brand["key"])
+        if entry is None or tier > TIERS.index(entry["tier"]):
+            entry = {
+                "brand": brand,
+                "tier": TIERS[tier],
+                "evidence": [],
+                "detector_version": DETECTOR_VERSION,
+            }
+            findings[brand["key"]] = entry
+        if entry["tier"] != TIERS[tier] or len(entry["evidence"]) >= 2:
+            return
+        # Keep surrounding qualifiers while bounding the materialized review quote.
+        left = max(0, left - 90)
+        right = min(len(clause), right + 90, left + 520)
+        start = offset + positions[left]
+        end = offset + positions[right - 1] + 1
+        while end < len(row["text"]) and unicodedata.combining(row["text"][end]):
+            end += 1
+        citation = cite(row, start, end)
+        if all(
+            (item["evidence_id"], item["start_char"], item["end_char"])
+            != (citation["evidence_id"], start, end)
+            for item in entry["evidence"]
+        ):
+            entry["evidence"].append({**citation, "signal": signal})
