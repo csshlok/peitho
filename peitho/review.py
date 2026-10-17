@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from .archive import EVIDENCE_FIELDS
 from .detection import Detector, normalized
-from .manifest import source_text
+from .manifest import creator_handle, source_text
 from .store import VISIBLE, Store, fingerprint
 
 LOG = logging.getLogger(__name__)
@@ -331,3 +331,104 @@ class Reviews:
                 post["revision"],
             ),
         )
+
+    def list(
+        self,
+        profile,
+        creator,
+        after,
+        limit,
+        tier=None,
+        status=None,
+        include_inactive=False,
+        *,
+        start=None,
+        end=None,
+    ):
+        if start and end and start > end:
+            raise ValueError("start date must be on or before end date")
+        filters = ["f.profile_id=?", "f.id>?"]
+        with self.store.connect(read_only=True) as db:
+            db.execute("BEGIN")
+            profile_id = self.profile_row(db, profile)["id"]
+            params = [profile_id, after]
+            if creator is not None:
+                filters.append("post.creator=?")
+                params.append(creator_handle(creator))
+            for clause, value in (
+                ("post.published_on>=?", start),
+                ("post.published_on<=?", end),
+            ):
+                if value is not None:
+                    filters.append(clause)
+                    params.append(value.isoformat())
+            if tier:
+                filters.append(f"{EFFECTIVE_TIER}=?")
+                params.append(tier)
+            if status:
+                filters.append(f"{STATUS}=?")
+                params.append(status)
+            if not include_inactive:
+                filters.append("f.active=1")
+            rows = db.execute(
+                f"SELECT {FINDING_COLUMNS} {FINDING_ROWS} WHERE {' AND '.join(filters)} ORDER BY f.id LIMIT ?",
+                (*params, limit + 1),
+            ).fetchall()
+        return {
+            "items": [public_finding(row) for row in rows[:limit]],
+            "next_after": rows[limit - 1]["id"] if len(rows) > limit else None,
+        }
+
+    @staticmethod
+    def finding_row(db, key):
+        row = db.execute(
+            f"SELECT {FINDING_COLUMNS} {FINDING_ROWS} WHERE f.public_id=?", (key,)
+        ).fetchone()
+        if not row:
+            raise LookupError("Finding could not be found.")
+        return row
+
+    def finding(self, key):
+        with self.store.connect(read_only=True) as db:
+            return public_finding(self.finding_row(db, key))
+
+    def summary(self, profile, creator):
+        with self.store.connect(read_only=True) as db:
+            db.execute("BEGIN")
+            row = self.profile_row(db, profile)
+            where = f"""f.profile_id=? AND post.creator=? AND f.active=1 AND {FRESH}
+                AND {STATUS}<>'dismissed' AND json_extract(f.snapshot,'$.brand.role')='competitor'"""
+            params = (row["id"], creator_handle(creator))
+            counts = {
+                item["tier"]: item["count"]
+                for item in db.execute(
+                    f"""
+                SELECT {EFFECTIVE_TIER} AS tier, COUNT(*) AS count {FINDING_ROWS}
+                WHERE {where} GROUP BY {EFFECTIVE_TIER}
+            """,
+                    params,
+                )
+            }
+            latest = {}
+            for tier in ("disclosed", "possible_commercial"):
+                found = db.execute(
+                    f"""
+                    SELECT {FINDING_COLUMNS} {FINDING_ROWS} WHERE {where} AND {EFFECTIVE_TIER}=?
+                    ORDER BY post.published_on DESC, f.id DESC LIMIT 1
+                """,
+                    (*params, tier),
+                ).fetchone()
+                latest[tier] = public_finding(found) if found else None
+            pending = db.execute(
+                """
+                SELECT COUNT(*) FROM posts JOIN review_sources s ON posts.id=s.post_id
+                WHERE posts.creator=? AND s.revision>?
+            """,
+                (params[1], row["scanned_through"]),
+            ).fetchone()[0]
+        return {
+            "counts": counts,
+            "latest_disclosed": latest["disclosed"],
+            "latest_possible": latest["possible_commercial"],
+            "posts_pending": pending,
+        }
