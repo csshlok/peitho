@@ -33,6 +33,12 @@ def main() -> None:
         "import", help="Index posts and local media from a JSON or JSON Lines manifest."
     )
     importer.add_argument("manifest", type=Path)
+    instagram = commands.add_parser(
+        "import-instagram", help="Import posts from a public Instagram profile link."
+    )
+    instagram.add_argument("profile")
+    instagram.add_argument("--limit", type=int, default=12)
+    instagram.add_argument("--captions-only", action="store_true")
     finder = commands.add_parser(
         "search", help="Find matching captions, transcripts, and image text."
     )
@@ -139,7 +145,7 @@ def main() -> None:
                         pass
                 print(json.dumps(derived.status()))
             return
-        if args.command in {"job", "import"}:
+        if args.command in {"job", "import", "import-instagram"}:
             show_job(args, store, parser)
             return
         if args.command == "ask":
@@ -203,8 +209,14 @@ def show_job(args, store: Store, parser) -> None:
     with workspace_writer(store):
         store.initialize()
         runner.recover()
-        if args.command == "import":
-            job_id = runner.queue(args.manifest)
+        if args.command in {"import", "import-instagram"}:
+            job_id = (
+                runner.queue(args.manifest)
+                if args.command == "import"
+                else runner.queue_instagram(
+                    args.profile, args.limit, download_media=not args.captions_only
+                )
+            )
             print(f"Import job {job_id}", flush=True)
             result = run_import(runner, job_id)
         else:
@@ -213,7 +225,10 @@ def show_job(args, store: Store, parser) -> None:
                 result = run_import(runner, args.id)
             else:
                 runner.cleanup()
-    if args.command == "import" and result["status"] == "completed":
+    if (
+        args.command in {"import", "import-instagram"}
+        and result["status"] == "completed"
+    ):
         print(f"Indexed {result['published_posts']} posts for @{result['creator']}.")
     print(json.dumps(result))
     if result["status"] in {"failed", "blocked"}:
