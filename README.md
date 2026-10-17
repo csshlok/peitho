@@ -14,6 +14,16 @@ uv run --no-sync python -m peitho search Valeora
 
 The sample returns an English sponsorship caption and a Portuguese excerpt at `00:12.400`. Search supports `--creator`, `--source`, `--limit`, and `--json`. The archive defaults to `.peitho/archive.sqlite3`. Pass `--db <path>` before the subcommand to choose another workspace.
 
+## Import a public Instagram profile
+
+```powershell
+uv run --no-sync python -m peitho import-instagram 'https://www.instagram.com/creator_name/' --limit 12
+```
+
+The importer reads posts linked on the public profile page and copies the captions and media exposed on those post pages. It supports up to 30 visible links per run and verifies the owner on each post. It processes available videos and carousel slides through the same transcription and OCR pipeline used by local imports. Prepare the media tools below before importing videos and slides. Add `--captions-only` to skip media downloads.
+
+The command prints the import job ID and coverage counts for visible links, collected posts, downloaded media, and missing media. A profile may expose only a portion of its history. If Instagram rate limits the import before any posts can be collected, resume the saved job later with `peitho job <id> resume`. If some posts were already collected, the job imports those and records the limit in its coverage.
+
 ## Import local media
 
 Install Tesseract 5 for image OCR. Peitho detects it on `PATH` or in common Windows install locations. Set `PEITHO_TESSERACT` to select another executable. Prepare the pinned local Whisper model and English and Portuguese Tesseract data once. [Tesseract installation](https://tesseract-ocr.github.io/tessdoc/Installation.html)
@@ -104,6 +114,7 @@ The sidecar scans as imports commit and resumes from the last saved cursor after
 | `GET /v1/openapi.json` | Typed API schema |
 | `GET /v1/models` | Local speech and OCR availability |
 | `POST /v1/imports` | Queue an absolute path to a local manifest |
+| `POST /v1/imports/instagram` | Queue a public `profile` URL, with optional `limit` and `download_media` |
 | `GET /v1/jobs/{id}` | Durable stage, post counts, and media coverage |
 | `POST /v1/jobs/{id}/{action}` | Pause, resume, or cancel |
 | `GET /v1/jobs/{id}/media` | Paginated attachment outcomes and diagnostics |
