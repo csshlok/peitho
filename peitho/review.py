@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, StringConstraints, model_validator
 from .archive import EVIDENCE_FIELDS
 from .detection import Detector, normalized
 from .manifest import creator_handle, source_text
-from .store import VISIBLE, Store, fingerprint
+from .store import VISIBLE, Store, fingerprint, now
 
 LOG = logging.getLogger(__name__)
 BATCH = 12
@@ -431,4 +431,57 @@ class Reviews:
             "latest_disclosed": latest["disclosed"],
             "latest_possible": latest["possible_commercial"],
             "posts_pending": pending,
+        }
+
+    def perform(self, key, change):
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self.finding_row(db, key)
+            if (
+                not row["fresh"]
+                or not row["active"]
+                or change.version != row["version"]
+                or change.previous_review_id != row["review_id"]
+            ):
+                raise ReviewConflict(
+                    "Finding or review changed. Reload the current finding before reviewing."
+                )
+            effective = change.tier or row["effective_tier"]
+            note = change.note or (
+                row["note"] or "" if row["reviewed_version"] == row["version"] else ""
+            )
+            db.execute(
+                """
+                INSERT INTO finding_reviews (finding_id, finding_version, action, note, effective_tier, created_at, snapshot)
+                VALUES (?,?,?,?,?,?,?)
+            """,
+                (
+                    row["id"],
+                    row["version"],
+                    change.action,
+                    note,
+                    effective,
+                    now(),
+                    row["snapshot"],
+                ),
+            )
+            return public_finding(self.finding_row(db, key))
+
+    def history(self, key, after, limit):
+        with self.store.connect(read_only=True) as db:
+            db.execute("BEGIN")
+            finding = self.finding_row(db, key)
+            rows = db.execute(
+                """
+                SELECT id, finding_version, action, note, effective_tier, created_at, snapshot FROM finding_reviews
+                WHERE finding_id=? AND id>? ORDER BY id LIMIT ?
+            """,
+                (finding["id"], after, limit + 1),
+            ).fetchall()
+        return {
+            "items": [
+                {**dict(row), "snapshot": json.loads(row["snapshot"])}
+                for row in rows[:limit]
+            ],
+            "next_after": rows[limit - 1]["id"] if len(rows) > limit else None,
         }
