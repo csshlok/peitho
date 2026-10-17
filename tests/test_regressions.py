@@ -1,0 +1,88 @@
+import io
+
+import pytest
+from test_backend import post, write_bundle
+from test_retrieval import MissingModel
+
+from peitho.archive import run_import, search
+from peitho.detection import Detector
+from peitho.enrichment import Enrichment
+from peitho.jobs import JobRunner
+from peitho.media import Extraction, LocalMedia, MediaError
+from peitho.questions import Questions
+from peitho.retrieval import Retrieval
+from peitho.review import Profile, ReviewAction, Reviews
+from peitho.store import Passage, Store
+
+
+class Engine:
+    def __init__(self):
+        self.error = None
+
+    def identity(self, kind):
+        if self.error:
+            raise self.error
+        return "engine:1"
+
+    def extract(self, *_args):
+        return Extraction(
+            "recognized", [Passage("ocr", "Paid partnership with Valeora")]
+        )
+
+
+class NoModel:
+    def select(self, _packet):
+        return None
+
+
+def workspace(tmp_path, media=None, **options):
+    store = Store(tmp_path / "archive.sqlite3")
+    store.initialize()
+    return store, JobRunner(store, media or Engine(), **options)
+
+
+def drain(runner):
+    while runner.step():
+        pass
+
+
+def questions(store, retrieval=None, model=None):
+    return Questions(
+        store,
+        retrieval or Retrieval(store, Enrichment(store, MissingModel())),
+        model or NoModel(),
+    )
+
+
+def image_bundle(tmp_path, name="bundle.json"):
+    (tmp_path / "slide.png").write_bytes(b"slide")
+    media = [{"kind": "image", "path": "slide.png"}]
+    return write_bundle(tmp_path, [post("one", media=media)], name=name)
+
+
+def found(store, word="Valeora"):
+    return search(store.database, word, None, 10)
+
+
+def test_corrupt_png_fails_that_item_only(tmp_path):
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (64, 64), "red").save(buffer, "PNG")
+    data = bytearray(buffer.getvalue())
+    data[data.index(b"IDAT") + 6] ^= 0xFF
+
+    class Real(LocalMedia):
+        def identity(self, kind):
+            return "real:1"
+
+        def ocr_files(self):
+            return tmp_path / "tesseract", [tmp_path / "eng"]
+
+    _, runner = workspace(tmp_path, Real(tmp_path / "models"))
+    (tmp_path / "bad.png").write_bytes(bytes(data))
+    media = [{"kind": "image", "path": "bad.png"}]
+    job = runner.queue(write_bundle(tmp_path, [post("one", media=media)]))
+    drain(runner)
+    status = runner.status(job)
+    assert status["status"] == "completed" and status["media"]["failed"] == 1

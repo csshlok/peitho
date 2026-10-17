@@ -228,7 +228,13 @@ class LocalMedia:
                         "failed", "image_too_large", "Image exceeds the pixel budget."
                     )
                 image.verify()
-        except (OSError, Image.DecompressionBombError) as error:
+        # Pillow reports a damaged PNG chunk as SyntaxError.
+        except (
+            OSError,
+            SyntaxError,
+            ValueError,
+            Image.DecompressionBombError,
+        ) as error:
             raise MediaError(
                 "failed", "invalid_image", "Could not decode this image."
             ) from error
