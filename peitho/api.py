@@ -24,9 +24,11 @@ from .archive import creators, resolve_evidence
 from .embeddings import ModelUnavailable
 from .enrichment import Enrichment
 from .jobs import JobConflict, JobRunner, workspace_writer
+from .questions import Questions
 from .retrieval import Retrieval, Scope
 from .store import SCHEMA_VERSION, Store
 from .tags import read_tags, replace_overrides
+from .vetting_api import register_vetting
 
 API_VERSION = 1
 
@@ -163,6 +165,7 @@ def create_app(
     *,
     runner: JobRunner | None = None,
     enrichment: Enrichment | None = None,
+    answer_model=None,
 ) -> FastAPI:
     if not (
         32 <= len(token) <= 512
@@ -175,6 +178,7 @@ def create_app(
     runner = runner if runner is not None else JobRunner(store)
     derived = enrichment if enrichment is not None else Enrichment(store)
     retrieval = Retrieval(store, derived)
+    questions = Questions(store, retrieval, answer_model)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -367,6 +371,7 @@ def create_app(
             "next_after": rows[limit - 1]["creator"] if len(rows) > limit else None,
         }
 
+    register_vetting(routes, questions)
     app.include_router(routes)
     return app
 
