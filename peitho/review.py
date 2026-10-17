@@ -1,15 +1,17 @@
 import json
 import logging
 import re
-from threading import Event
+import sqlite3
+from threading import Event, Thread
 from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
-from .detection import normalized
+from .archive import EVIDENCE_FIELDS
+from .detection import Detector, normalized
 from .manifest import source_text
-from .store import Store
+from .store import VISIBLE, Store, fingerprint
 
 LOG = logging.getLogger(__name__)
 BATCH = 12
@@ -141,6 +143,24 @@ class Reviews:
         self.stopping = Event()
         self.thread = None
 
+    def start(self):
+        self.thread = Thread(target=self.run, name="peitho-findings", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stopping.set()
+        if self.thread:
+            self.thread.join()
+
+    def run(self):
+        while not self.stopping.is_set():
+            try:
+                if self.step():
+                    continue
+            except (sqlite3.Error, OSError):
+                LOG.warning("Finding indexing will retry after a local archive error.")
+            self.stopping.wait(0.15)
+
     @staticmethod
     def profile_row(db, key):
         row = db.execute(
@@ -195,3 +215,119 @@ class Reviews:
                         (config, old["id"]),
                     )
             return public_profile(self.profile_row(db, key))
+
+    def step(self):
+        with self.store.connect(read_only=True) as db:
+            db.execute("BEGIN")
+            clock = db.execute(
+                "SELECT revision FROM review_clock WHERE slot=1"
+            ).fetchone()[0]
+            profile = db.execute(
+                """
+                SELECT * FROM brand_profiles WHERE scanned_through<? ORDER BY scanned_through,id LIMIT 1
+            """,
+                (clock,),
+            ).fetchone()
+            if not profile:
+                return False
+            detector = Detector.compile(json.loads(profile["config"]))
+            posts = db.execute(
+                """
+                SELECT src.*, post.public_id, post.creator, post.published_on, post.permalink
+                FROM review_sources src JOIN posts post ON post.id=src.post_id
+                WHERE src.revision>? ORDER BY src.revision LIMIT ?
+            """,
+                (profile["scanned_through"], BATCH),
+            ).fetchall()
+            work = []
+            for post in posts:
+                passages = db.execute(
+                    f"""
+                    SELECT {EVIDENCE_FIELDS} FROM passages p JOIN posts post ON post.id=p.post_id
+                    LEFT JOIN media ON media.id=p.media_id WHERE p.post_id=? AND {VISIBLE} ORDER BY p.id
+                """,
+                    (post["post_id"],),
+                )
+                work.append((post, detector.scan(passages)))
+                if self.stopping.is_set():
+                    return False
+
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            through = posts[-1]["revision"] if posts else clock
+            if (
+                self.stopping.is_set()
+                or not db.execute(
+                    """
+                UPDATE brand_profiles SET scanned_through=? WHERE id=? AND version=? AND scanned_through=?
+            """,
+                    (
+                        through,
+                        profile["id"],
+                        profile["version"],
+                        profile["scanned_through"],
+                    ),
+                ).rowcount
+            ):
+                return False
+            for post, matches in work:
+                current = db.execute(
+                    "SELECT revision FROM review_sources WHERE post_id=?",
+                    (post["post_id"],),
+                ).fetchone()
+                if current and current[0] == post["revision"]:
+                    self.publish(db, profile, post, matches)
+        return True
+
+    @staticmethod
+    def publish(db, profile, post, matches):
+        for brand, item in matches.items():
+            snapshot = {
+                **item,
+                "post_id": post["public_id"],
+                "creator": post["creator"],
+                "published_on": post["published_on"],
+                "permalink": post["permalink"],
+            }
+            signature = fingerprint(snapshot)
+            key = "finding_" + fingerprint(
+                profile["public_id"], post["public_id"], brand
+            )
+            db.execute(
+                """
+                INSERT INTO findings (public_id, profile_id, post_id, brand_key, tier,
+                                      profile_version, source_revision, signature, snapshot)
+                VALUES (?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(profile_id, post_id, brand_key) DO UPDATE SET
+                    version=findings.version+(findings.signature<>excluded.signature OR findings.active=0),
+                    tier=excluded.tier, profile_version=excluded.profile_version,
+                    source_revision=excluded.source_revision, signature=excluded.signature,
+                    snapshot=excluded.snapshot, active=1
+            """,
+                (
+                    key,
+                    profile["id"],
+                    post["post_id"],
+                    brand,
+                    item["tier"],
+                    profile["version"],
+                    post["revision"],
+                    signature,
+                    json.dumps(snapshot, ensure_ascii=False),
+                ),
+            )
+        db.execute(
+            """
+            UPDATE findings SET active=0, version=version+1, profile_version=?, source_revision=?
+            WHERE profile_id=? AND post_id=? AND active=1
+              AND (profile_version<>? OR source_revision<>?)
+        """,
+            (
+                profile["version"],
+                post["revision"],
+                profile["id"],
+                post["post_id"],
+                profile["version"],
+                post["revision"],
+            ),
+        )
