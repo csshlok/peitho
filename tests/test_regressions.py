@@ -111,6 +111,27 @@ def test_unexpected_stage_error_fails_the_job(tmp_path, monkeypatch):
     assert runner.status(job)["status"] == "failed"
 
 
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Does this creator recommend Valeora?",
+        "Any mention of Valeora?",
+        "Have they discussed Valeora?",
+        "Has she promoted anything from Valeora?",
+        "Ela recomenda Valeora?",
+    ],
+)
+def test_question_phrasing_is_not_a_required_term(tmp_path, question):
+    store, runner = workspace(tmp_path)
+    run_import(
+        runner,
+        runner.queue(
+            write_bundle(tmp_path, [post("one", caption="I love Valeora cream.")])
+        ),
+    )
+    assert questions(store).ask("demo_studio", question)["status"] == "supported"
+
+
 def test_json_lines_blank_lines_are_ignored(tmp_path):
     _, runner = workspace(tmp_path, batch_size=1)
     bundle = tmp_path / "bundle.jsonl"

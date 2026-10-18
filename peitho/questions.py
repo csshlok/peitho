@@ -26,6 +26,15 @@ STOP = set(  # The one-line-per-language word lists stay readable in this form.
     ele em era essa esse esta falou fez ja me mencao mencionou menciona mostrar na nas no nos o os ou para
     pela pelo por postou publicou qual quais quando que quero sobre tem teve uma um usa usou voce""".split()  # noqa: SIM905
 )
+# Words that describe the act of asking, not the subject being asked about.
+STOP |= set(
+    """any anything some something they their them mentioning discuss discusses discussed discussing
+    recommend recommends recommended recommending promote promotes promoted promoting feature features
+    featured featuring talks says showed shows shown posted posting share shares shared like likes liked
+    try tries tried think thinks
+    algum alguma algo recomenda recomendou recomendar discute discutiu comentou comenta divulga divulgou
+    falar fala gosta""".split()  # noqa: SIM905
+)
 CONCEPTS = (
     ("fragrance free", "no fragrance", "unscented", "sem fragrancia", "sem perfume"),
     ("dry skin", "pele seca", "pele ressecada"),
