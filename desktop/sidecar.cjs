@@ -64,8 +64,9 @@ async function startSidecar({ command, database, cwd, startupMs = 30_000, shutdo
       if (path !== '/health' && !path.startsWith('/v1/')) throw new Error('Invalid sidecar route.');
       const headers = new Headers(options.headers);
       headers.set('Authorization', `Bearer ${token}`);
+      const timeout = /^\/v1\/creators\/[^/?]+\/ask(?:\?|$)/.test(path) ? 30_000 : 5_000;
       return fetch(origin + path, { ...options, headers, redirect: 'error',
-        signal: options.signal ?? AbortSignal.timeout(5000) });
+        signal: options.signal ?? AbortSignal.timeout(timeout) });
     }
     const response = await request('/v1/system/identity');
     const identity = response.ok ? await response.json() : null;
