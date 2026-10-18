@@ -109,3 +109,16 @@ def test_unexpected_stage_error_fails_the_job(tmp_path, monkeypatch):
     job = runner.queue(write_bundle(tmp_path, [post("one", caption="x")]))
     drain(runner)
     assert runner.status(job)["status"] == "failed"
+
+
+def test_json_lines_blank_lines_are_ignored(tmp_path):
+    _, runner = workspace(tmp_path, batch_size=1)
+    bundle = tmp_path / "bundle.jsonl"
+    line = '{"id":"%s","published_on":"2026-01-01","permalink":"https://example.invalid/a"}'
+    bundle.write_bytes(
+        "\r\n".join(
+            ['{"creator":"demo_studio"}', line % "a", "", line % "b", "", "  ", ""]
+        ).encode()
+    )
+    result = run_import(runner, runner.queue(bundle))
+    assert result["status"] == "completed" and result["published_posts"] == 2

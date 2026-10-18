@@ -237,6 +237,8 @@ def read_batch(snapshot: Path, root: Path, offset: int, number: int, batch_size:
                 raise ValueError(
                     f"post {number + index + 1} exceeds the 2 MiB input limit"
                 )
+            if not line.strip():
+                continue
             try:
                 post = Post.model_validate_json(line)
                 for item in post.media:
