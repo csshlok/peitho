@@ -366,9 +366,9 @@ class JobRunner:
             job = connection.execute("""
                 SELECT j.* FROM jobs j WHERE j.status IN ('queued','running')
                 AND (j.stage='validate' OR NOT EXISTS (
-                    SELECT 1 FROM jobs older WHERE (older.creator=j.creator OR older.creator IS NULL)
-                    AND older.rowid<j.rowid
-                    AND older.status IN ('queued','running','paused','blocked')
+                    SELECT 1 FROM jobs older WHERE older.rowid<j.rowid
+                    AND ((older.creator=j.creator AND older.status IN ('queued','running','paused'))
+                        OR (older.creator IS NULL AND older.status IN ('queued','running')))
                 )) ORDER BY j.rowid LIMIT 1
             """).fetchone()
             if job is None:

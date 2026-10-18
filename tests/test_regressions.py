@@ -122,3 +122,27 @@ def test_json_lines_blank_lines_are_ignored(tmp_path):
     )
     result = run_import(runner, runner.queue(bundle))
     assert result["status"] == "completed" and result["published_posts"] == 2
+
+
+def test_paused_unvalidated_import_does_not_stall_other_creators(tmp_path):
+    _, runner = workspace(tmp_path)
+    first = runner.queue(write_bundle(tmp_path, [post("a", caption="x")]))
+    runner.change(first, "pause")
+    second = runner.queue(
+        write_bundle(tmp_path, [post("b", caption="y")], "b.json", "other")
+    )
+    drain(runner)
+    assert runner.status(second)["status"] == "completed"
+
+
+def test_newer_import_runs_while_an_older_one_waits_for_setup(tmp_path):
+    engine = Engine()
+    engine.error = MediaError("blocked", "setup", "Engine setup is required.")
+    store, runner = workspace(tmp_path, engine)
+    first = run_import(runner, runner.queue(image_bundle(tmp_path)))
+    assert first["status"] == "blocked"
+    second = run_import(
+        runner,
+        runner.queue(write_bundle(tmp_path, [post("new", caption="fresh")], "n.json")),
+    )
+    assert second["status"] == "completed" and len(found(store, "fresh")) == 1
