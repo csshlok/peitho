@@ -11,6 +11,7 @@ from .embeddings import prepare_retrieval
 from .enrichment import Enrichment
 from .jobs import JobRunner, workspace_writer
 from .media import prepare_media
+from .questions import Questions
 from .retrieval import Retrieval, Scope
 from .store import Store
 from .tags import tag_batch
@@ -49,6 +50,13 @@ def main() -> None:
     finder.add_argument("--post-type")
     finder.add_argument("--language")
     finder.add_argument("--json", action="store_true")
+    asker = commands.add_parser(
+        "ask", help="Answer a creator question with scoped archive evidence."
+    )
+    asker.add_argument("creator")
+    asker.add_argument("question")
+    asker.add_argument("--from", dest="start", type=date.fromisoformat)
+    asker.add_argument("--to", dest="end", type=date.fromisoformat)
     job = commands.add_parser("job", help="Inspect or control a persisted import.")
     job.add_argument("id")
     job.add_argument(
@@ -110,6 +118,12 @@ def main() -> None:
             return
         if args.command in {"job", "import"}:
             show_job(args, store, parser)
+            return
+        if args.command == "ask":
+            answer = Questions(store, Retrieval(store)).ask(
+                args.creator, args.question, args.start, args.end
+            )
+            print(json.dumps(answer))
             return
         scope = Scope(
             creator=args.creator,
