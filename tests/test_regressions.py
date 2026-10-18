@@ -86,3 +86,26 @@ def test_corrupt_png_fails_that_item_only(tmp_path):
     drain(runner)
     status = runner.status(job)
     assert status["status"] == "completed" and status["media"]["failed"] == 1
+
+
+def test_unexpected_engine_error_does_not_stop_the_worker(tmp_path):
+    class Broken(Engine):
+        def extract(self, *_args):
+            raise SyntaxError("decoder bug")
+
+    _, runner = workspace(tmp_path, Broken())
+    first = runner.queue(image_bundle(tmp_path))
+    drain(runner)
+    assert runner.status(first)["media"]["failed"] == 1
+
+
+def test_unexpected_stage_error_fails_the_job(tmp_path, monkeypatch):
+    _, runner = workspace(tmp_path)
+
+    def explode(_job):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(runner, "validate", explode)
+    job = runner.queue(write_bundle(tmp_path, [post("one", caption="x")]))
+    drain(runner)
+    assert runner.status(job)["status"] == "failed"

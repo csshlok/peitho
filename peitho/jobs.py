@@ -413,6 +413,20 @@ class JobRunner:
                 connection.execute("BEGIN IMMEDIATE")
                 if not self.apply_action(connection, job["id"]):
                     self.finish(connection, job["id"], "failed", code, detail)
+        except sqlite3.Error:
+            raise
+        except Exception as error:  # noqa: BLE001
+            LOG.warning("An import stage raised %s", type(error).__name__)
+            with self.store.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if not self.apply_action(connection, job["id"]):
+                    self.finish(
+                        connection,
+                        job["id"],
+                        "failed",
+                        "import_error",
+                        "The import stopped on an unexpected error.",
+                    )
         return True
 
     def fetch_instagram(self, job):
@@ -604,6 +618,8 @@ class JobRunner:
                 )
             if stop():
                 return
+        except (MediaInterrupted, sqlite3.Error):
+            raise
         except MediaError as failure:
             error = failure
         except (OSError, ValueError) as failure:
@@ -615,6 +631,14 @@ class JobRunner:
             LOG.debug(
                 "Failed to read a media attachment of type %s", type(failure).__name__
             )
+        except Exception as failure:  # noqa: BLE001
+            # One attachment that a decoder or engine cannot handle must not stop the worker.
+            error = MediaError(
+                "failed",
+                "media_processing_failed",
+                "The local engine could not process this attachment.",
+            )
+            LOG.warning("Media processing raised %s", type(failure).__name__)
         finally:
             if temporary:
                 remove_temporary(temporary)
