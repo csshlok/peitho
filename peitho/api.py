@@ -26,6 +26,7 @@ from .enrichment import Enrichment
 from .jobs import JobConflict, JobRunner, workspace_writer
 from .questions import Questions
 from .retrieval import Retrieval, Scope
+from .review import ReviewConflict, Reviews
 from .store import SCHEMA_VERSION, Store
 from .tags import read_tags, replace_overrides
 from .vetting_api import register_vetting
@@ -179,6 +180,7 @@ def create_app(
     derived = enrichment if enrichment is not None else Enrichment(store)
     retrieval = Retrieval(store, derived)
     questions = Questions(store, retrieval, answer_model)
+    reviews = Reviews(store)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -187,12 +189,16 @@ def create_app(
             runner.start()
             try:
                 derived.start()
+                reviews.start()
                 yield
             finally:
                 try:
-                    derived.stop()
+                    reviews.stop()
                 finally:
-                    runner.stop()
+                    try:
+                        derived.stop()
+                    finally:
+                        runner.stop()
 
     def authenticate(authorization: Annotated[str | None, Header()] = None):
         if not authorization or not compare_digest(
@@ -233,6 +239,10 @@ def create_app(
     @app.exception_handler(JobConflict)
     async def job_conflict(_request: Request, error: JobConflict):
         return api_error(409, "job_conflict", str(error))
+
+    @app.exception_handler(ReviewConflict)
+    async def review_conflict(_request: Request, error: ReviewConflict):
+        return api_error(409, "review_conflict", str(error))
 
     @app.exception_handler(ModelUnavailable)
     async def embedding_error(_request: Request, error: ModelUnavailable):
@@ -371,7 +381,7 @@ def create_app(
             "next_after": rows[limit - 1]["creator"] if len(rows) > limit else None,
         }
 
-    register_vetting(routes, questions)
+    register_vetting(routes, questions, reviews)
     app.include_router(routes)
     return app
 
