@@ -13,6 +13,7 @@ from .jobs import JobRunner, workspace_writer
 from .media import prepare_media
 from .questions import Questions
 from .retrieval import Retrieval, Scope
+from .review import Profile, ProfileUpdate, ReviewAction, Reviews
 from .store import Store
 from .tags import tag_batch
 
@@ -57,6 +58,28 @@ def main() -> None:
     asker.add_argument("question")
     asker.add_argument("--from", dest="start", type=date.fromisoformat)
     asker.add_argument("--to", dest="end", type=date.fromisoformat)
+    vetting = commands.add_parser(
+        "vetting", help="Manage brand profiles and review findings."
+    )
+    actions = vetting.add_subparsers(dest="vetting_action", required=True)
+    new_profile = actions.add_parser("create-profile")
+    new_profile.add_argument("file", type=Path)
+    update_profile = actions.add_parser("update-profile")
+    update_profile.add_argument("profile_id")
+    update_profile.add_argument("file", type=Path)
+    profile_info = actions.add_parser("profile")
+    profile_info.add_argument("profile_id")
+    findings = actions.add_parser("findings")
+    findings.add_argument("profile_id")
+    findings.add_argument("--creator")
+    findings.add_argument("--after", type=int, default=0)
+    findings.add_argument("--limit", type=int, default=50)
+    review = actions.add_parser("review")
+    review.add_argument("finding_id")
+    review.add_argument("file", type=Path)
+    actions.add_parser(
+        "index", help="Finish pending finding scans in a closed workspace."
+    )
     job = commands.add_parser("job", help="Inspect or control a persisted import.")
     job.add_argument("id")
     job.add_argument(
@@ -125,6 +148,9 @@ def main() -> None:
             )
             print(json.dumps(answer))
             return
+        if args.command == "vetting":
+            print(json.dumps(vetting_command(args, store)))
+            return
         scope = Scope(
             creator=args.creator,
             source_kind=args.source,
@@ -192,6 +218,37 @@ def show_job(args, store: Store, parser) -> None:
     print(json.dumps(result))
     if result["status"] in {"failed", "blocked"}:
         parser.exit(1, f"peitho: {result['error']}\n")
+
+
+def vetting_command(args, store):
+    reviews = Reviews(store)
+    action = args.vetting_action
+    if action == "profile":
+        return reviews.profile(args.profile_id)
+    if action == "findings":
+        if not 1 <= args.limit <= 100 or not 0 <= args.after < 2**63:
+            raise ValueError("Invalid findings limit or cursor.")
+        return reviews.list(args.profile_id, args.creator, args.after, args.limit)
+    with workspace_writer(store):
+        store.initialize()
+        if action == "index":
+            while reviews.step():
+                pass
+            return {"status": "complete"}
+        with args.file.open("rb") as source:
+            payload = source.read(256 * 1024 + 1)
+        if len(payload) > 256 * 1024:
+            raise ValueError("Vetting JSON input exceeds 256 KiB.")
+        payload = payload.decode("utf-8-sig")
+        if action == "create-profile":
+            return reviews.save_profile(Profile.model_validate_json(payload))
+        if action == "update-profile":
+            return reviews.save_profile(
+                ProfileUpdate.model_validate_json(payload), args.profile_id
+            )
+        return reviews.perform(
+            args.finding_id, ReviewAction.model_validate_json(payload)
+        )
 
 
 if __name__ == "__main__":
