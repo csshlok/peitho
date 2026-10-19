@@ -34,6 +34,23 @@ def normalized(value):
     return " ".join(re.findall(r"[^\W_]+", folded_text(value)[0]))
 
 
+def alias_pattern(value):
+    """Match a brand name with its spacing and punctuation variants."""
+    parts = re.split(r"([\W_]+)", folded_text(value)[0])
+    words = [(i, word) for i, word in enumerate(parts) if i % 2 == 0 and word]
+    pattern = re.escape(words[0][1])
+    for (i, before), (j, word) in pairwise(words):
+        gap = "".join(parts[i + 1 : j])
+        if re.fullmatch(r"[\s_-]+", gap):
+            joiner = r"[\s_-]+"
+        else:
+            # Initialisms such as e.l.f. need their punctuation, so "elf" stays a word.
+            minimum = 1 if len(before) == len(word) == 1 else 0
+            joiner = rf"[\s_.'’‘&+!·-]{{{minimum},3}}"
+        pattern += joiner + re.escape(word)
+    return pattern
+
+
 @dataclass(frozen=True)
 class Detector:
     brands: dict
@@ -52,16 +69,15 @@ class Detector:
             key = normalized(brand["name"])
             group = f"brand{i}"
             brands[group] = {"key": key, "role": role, "name": brand["name"]}
-            for value in sorted(
+            for size, alias in sorted(
                 {
-                    normalized(brand["name"]),
-                    *(normalized(alias) for alias in brand["aliases"]),
+                    (len(normalized(value)), alias_pattern(value))
+                    for value in (brand["name"], *brand["aliases"])
                 }
             ):
-                alias = r"[\s_-]+".join(map(re.escape, value.split()))
                 forms.append(
                     (
-                        len(value),
+                        size,
                         f"(?P<{group}_n{len(forms)}>(?<![\\w@#]){alias}(?!\\w))",
                     )
                 )

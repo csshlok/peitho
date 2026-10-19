@@ -164,6 +164,15 @@ def test_semantic_only_matches_are_offered_without_claiming_support(tmp_path):
     assert chosen["citations"][0]["quote"] == quote and chosen["related"] == []
 
 
+def test_initialism_brand_does_not_match_the_plain_word():
+    profile = Profile(
+        brand={"name": "Mine"}, category="x", competitors=[{"name": "e.l.f."}]
+    )
+    assert not Detector.compile(profile.model_dump()).scan(
+        [{"text": "An elf costume", "evidence_id": "e", "source_kind": "caption"}]
+    )
+
+
 def test_cancelled_publish_is_reported_as_incomplete_until_reimported(tmp_path):
     store, runner = workspace(tmp_path, batch_size=1)
     bundle = write_bundle(
