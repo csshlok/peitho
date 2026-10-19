@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from test_backend import (
+    ControlledMedia,
     client_for,
     post,
     queue,
@@ -17,8 +18,9 @@ from test_retrieval import MissingModel, transcript
 
 from peitho.detection import Detector
 from peitho.enrichment import Enrichment
+from peitho.jobs import JobRunner
 from peitho.retrieval_schema import RETRIEVAL_SCHEMA
-from peitho.review import Profile, Reviews
+from peitho.review import Profile, ProfileUpdate, Reviews
 from peitho.store import SCHEMA, Passage, Store, add_passages, post_identity
 
 PROFILE = {
@@ -463,3 +465,106 @@ def test_cli_import_question_and_review(tmp_path):
         json.loads(run("vetting", "review", finding["id"], decision))["status"]
         == "dismissed"
     )
+
+
+def test_replacing_media_invalidates_live_approval_and_preserves_old_snapshot(tmp_path):
+    store = Store(tmp_path / "archive.sqlite3")
+    media = ControlledMedia()
+    slide = tmp_path / "sponsorship.png"
+    slide.write_bytes(b"Paid partnership with Blue Spring.")
+    manifest = write_bundle(
+        tmp_path,
+        [
+            post(
+                "slide",
+                post_type="carousel",
+                media=[{"kind": "image", "path": slide.name}],
+            )
+        ],
+    )
+    with client_for(
+        store, JobRunner(store, media), Enrichment(store, MissingModel())
+    ) as client:
+        profile = profile_for(client)["id"]
+        media.allow.set()
+        assert wait_job(client, queue(client, manifest))["status"] == "completed"
+        drain(client, profile)
+        (original,) = listing(client, profile)["items"]
+        old_quote = original["evidence"][0]
+        assert old_quote["slide"] == 1
+        endpoint = f"/v1/findings/{original['id']}"
+        approved = client.post(
+            endpoint + "/reviews",
+            json={"action": "approve", "version": original["version"]},
+        ).json()
+        assert approved["status"] == "approved"
+        media.started.clear()
+        media.allow.clear()
+        slide.write_bytes(b"Picked up Blue Spring on the way home.")
+        job = queue(client, manifest)
+        try:
+            assert media.started.wait(10)
+            assert client.get(endpoint).json()["status"] == "needs_review"
+            assert (
+                client.get(f"/v1/evidence/{old_quote['evidence_id']}").status_code
+                == 404
+            )
+            stale = client.post(
+                endpoint + "/reviews",
+                json={
+                    "action": "approve",
+                    "version": approved["version"],
+                    "previous_review_id": approved["review"]["id"],
+                },
+            )
+            assert stale.status_code == 409
+        finally:
+            media.allow.set()
+        assert wait_job(client, job)["status"] == "completed"
+        drain(client, profile)
+        current = client.get(endpoint).json()
+        assert (
+            current["status"] == "needs_review" and current["tier"] == "organic_mention"
+        )
+        assert client.get(endpoint + "/reviews").json()["items"][0]["snapshot"][
+            "evidence"
+        ] == [old_quote]
+
+
+def test_profile_revision_prevents_publication_of_in_flight_scan(tmp_path, monkeypatch):
+    store = Store(tmp_path / "archive.sqlite3")
+    store.initialize()
+    with store.connect() as db:
+        public_id = post_identity("demo_studio", "deal")
+        post_id = db.execute(
+            """
+            INSERT INTO posts(public_id,creator,source_id,published_on,permalink)
+            VALUES (?,'demo_studio','deal','2026-01-01','https://example.invalid')
+        """,
+            (public_id,),
+        ).lastrowid
+        add_passages(
+            db,
+            post_id,
+            public_id,
+            "prepared",
+            [Passage("caption", "Paid partnership with Nova Glow.")],
+        )
+    service = Reviews(store)
+    profile = service.save_profile(Profile.model_validate(PROFILE))["id"]
+    scan = Detector.scan
+    rewrite = ProfileUpdate.model_validate({**PROFILE, "competitors": [], "version": 1})
+
+    def edit_during_scan(detector, passages):
+        result = scan(detector, passages)
+        assert service.save_profile(rewrite, profile)["version"] == 2
+        return result
+
+    with monkeypatch.context() as edits:
+        edits.setattr(Detector, "scan", edit_during_scan)
+        assert not service.step()
+    assert service.list(profile, None, 0, 100)["items"] == []
+    assert service.profile(profile)["posts_pending"] == 1
+    assert service.step()
+    (finding,) = service.list(profile, None, 0, 100)["items"]
+    assert finding["brand"]["role"] == "unassigned"
