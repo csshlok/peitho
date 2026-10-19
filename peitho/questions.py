@@ -138,6 +138,17 @@ def coverage(db, creator, scope):
     """,
         (creator,),
     ).fetchone()[0]
+    # An import stopped mid-publish leaves posts out until a later import completes.
+    partial = db.execute(
+        """
+        SELECT 1 FROM jobs stopped WHERE creator=? AND status IN ('cancelled','failed')
+        AND stage='publish' AND published_posts<total_posts AND NOT EXISTS (
+            SELECT 1 FROM jobs later WHERE later.creator=stopped.creator
+            AND later.rowid>stopped.rowid AND later.status IN ('completed','blocked')
+        ) LIMIT 1
+    """,
+        (creator,),
+    ).fetchone()
     incomplete = {
         "pending",
         "processing",
@@ -150,6 +161,7 @@ def coverage(db, creator, scope):
         totals["posts"] > 0
         and totals["posts"] == totals["searchable_posts"]
         and not jobs
+        and not partial
         and not any(incomplete.intersection(items) for items in media.values())
     )
     return {**totals, "media": media, "open_imports": jobs, "complete": complete}

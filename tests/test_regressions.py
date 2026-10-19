@@ -164,6 +164,23 @@ def test_semantic_only_matches_are_offered_without_claiming_support(tmp_path):
     assert chosen["citations"][0]["quote"] == quote and chosen["related"] == []
 
 
+def test_cancelled_publish_is_reported_as_incomplete_until_reimported(tmp_path):
+    store, runner = workspace(tmp_path, batch_size=1)
+    bundle = write_bundle(
+        tmp_path, [post("one", caption="hello"), post("two", caption="Valeora")]
+    )
+    job = runner.queue(bundle)
+    while runner.status(job)["published_posts"] < 1:
+        runner.step()
+    runner.change(job, "cancel")
+    runner.step()
+    answer = questions(store).ask("demo_studio", "Valeora")
+    assert answer["status"] == "insufficient_coverage"
+    assert not answer["coverage"]["complete"]
+    run_import(runner, runner.queue(bundle))
+    assert questions(store).ask("demo_studio", "Valeora")["coverage"]["complete"]
+
+
 def test_json_lines_blank_lines_are_ignored(tmp_path):
     _, runner = workspace(tmp_path, batch_size=1)
     bundle = tmp_path / "bundle.jsonl"
