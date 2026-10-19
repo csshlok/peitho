@@ -1,3 +1,8 @@
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+
+import pytest
 from test_backend import (
     ControlledMedia,
     client_for,
@@ -8,8 +13,10 @@ from test_backend import (
 )
 from test_retrieval import MissingModel, transcript
 
+from peitho.answer_model import LocalAnswerModel, Selection
 from peitho.enrichment import Enrichment
 from peitho.jobs import JobRunner
+from peitho.questions import PACKET_BYTES
 from peitho.store import Store
 
 ASK = "/v1/creators/demo_studio/ask"
@@ -145,3 +152,122 @@ class Selector:
         if self.before_return:
             self.before_return()
         return self.choice
+
+
+def test_compact_packets_model_selection_and_revalidation(tmp_path):
+    model = Selector()
+    store = Store(tmp_path / "archive.sqlite3")
+    body = (
+        "☀ "
+        + ("Long personal narrative with irrelevant details. " * 26)
+        + ("I do not use this fragrance-free sunscreen. " + "É " * 175)
+    )
+    other = "A fragrance-free sunscreen worked for someone else."
+    with client_for(
+        store, enrichment=Enrichment(store, MissingModel()), answer_model=model
+    ) as client:
+        bundle = write_bundle(
+            tmp_path, [post("long", caption=body), post("context", caption=other)]
+        )
+        assert wait_job(client, queue(client, bundle))["status"] == "completed"
+        baseline = ask(client, "Has she mentioned fragrance-free sunscreen?")
+        assert any("do not use" in item["quote"] for item in baseline["citations"])
+        packet = json.loads(model.packet)
+        assert len(model.packet.encode("utf-8")) <= PACKET_BYTES
+        assert len(packet["excerpts"]) == 2
+        assert sum(len(item["quote"]) for item in packet["excerpts"]) < len(body)
+        for invalid in (
+            Selection(excerpts=[500]),
+            Selection(excerpts=[1, 1]),
+            {"excerpts": [1], "claims": ["unverified"]},
+        ):
+            model.choice = invalid
+            assert (
+                ask(client, "Has she mentioned fragrance-free sunscreen?") == baseline
+            )
+        model.choice = Selection(excerpts=[2])
+        chosen = ask(client, "Has she mentioned fragrance-free sunscreen?")
+        assert chosen["method"] == "model_selected"
+        assert len(chosen["citations"]) == 1
+        assert all(
+            claim["text"] in {value["quote"] for value in baseline["citations"]}
+            for claim in chosen["claims"]
+        )
+        removed = chosen["citations"][0]["evidence_id"]
+
+        def replace():
+            with store.connect() as db:
+                db.execute("DELETE FROM passages WHERE public_id=?", (removed,))
+
+        model.before_return = replace
+        result = ask(client, "Has she mentioned fragrance-free sunscreen?")
+        assert result["method"] == "extractive"
+        assert removed not in {value["evidence_id"] for value in result["citations"]}
+        assert len(result["citations"]) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"question": "?"},
+        {"question": ""},
+        {"question": "x" * 501},
+        {"question": "Has she said?"},
+        {"question": "has she discussed \x00"},
+        {"question": QUESTION, "start": "2024-03-01", "end": "2024-02-01"},
+        {"question": QUESTION, "start": "2024-02-30"},
+        {"question": QUESTION, "creator": "outsider"},
+    ],
+)
+def test_invalid_questions(tmp_path, body):
+    store = Store(tmp_path / "archive.sqlite3")
+    with client_for(store, enrichment=Enrichment(store, MissingModel())) as client:
+        bundle = write_bundle(tmp_path, [post("demo", caption=QUOTE)])
+        assert wait_job(client, queue(client, bundle))["status"] == "completed"
+        assert client.post(ASK, json=body).status_code == 422
+
+
+def test_loopback_model_http_contract_and_malformed_responses(monkeypatch):
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        replies = iter(
+            [
+                (200, {"done": True, "response": '{"excerpts":[1]}'}),
+                (200, {"done": True, "response": '{"excerpts":[true]}'}),
+                (200, {"done": True, "response": '{"excerpts":[1],"claims":["fake"]}'}),
+                (200, {"done": False, "response": '{"excerpts":[1]}'}),
+                (200, {"done": True, "response": "x" * 32_769}),
+                (307, {}),
+            ]
+        )
+
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append((self.path, body))
+            status, result = next(self.replies)
+            self.send_response(status)
+            if status == 307:
+                self.send_header("Location", "https://example.invalid")
+            self.end_headers()
+            self.wfile.write(json.dumps(result).encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        monkeypatch.setenv("PEITHO_ANSWER_PORT", str(server.server_port))
+        monkeypatch.setenv("PEITHO_ANSWER_MODEL", "local-test")
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            model = LocalAnswerModel()
+            assert model.select('{"excerpts":[]}') == Selection(excerpts=[1])
+            assert all(model.select("{}") is None for _ in range(5))
+            monkeypatch.setenv("PEITHO_ANSWER_MODEL", "remote:cloud")
+            assert LocalAnswerModel().select("{}") is None
+        finally:
+            server.shutdown()
+            thread.join()
+    assert {path for path, _ in received} == {"/api/generate"}
+    assert received[0][1]["format"]["additionalProperties"] is False
