@@ -1,4 +1,7 @@
 import json
+import sqlite3
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -14,8 +17,9 @@ from test_retrieval import MissingModel, transcript
 
 from peitho.detection import Detector
 from peitho.enrichment import Enrichment
-from peitho.review import Profile
-from peitho.store import Store
+from peitho.retrieval_schema import RETRIEVAL_SCHEMA
+from peitho.review import Profile, Reviews
+from peitho.store import SCHEMA, Passage, Store, add_passages, post_identity
 
 PROFILE = {
     "brand": {"name": "Harbor Labs"},
@@ -383,3 +387,79 @@ def test_profile_rejects_empty_or_ambiguous_aliases(bad_brand):
         Profile.model_validate(
             {**PROFILE, "competitors": [PROFILE["competitors"][0], bad_brand]}
         )
+
+
+def test_reviews_resume_after_upgrade_from_populated_v2(tmp_path):
+    store = Store(tmp_path / "previous.sqlite3")
+    with store.connect() as db:
+        db.executescript(SCHEMA + RETRIEVAL_SCHEMA + "PRAGMA user_version=2;")
+        for number in range(30):
+            key = post_identity("demo_studio", str(number))
+            row = db.execute(
+                """
+                INSERT INTO posts (public_id,creator,source_id,published_on,permalink)
+                VALUES (?,'demo_studio',?,'2026-01-01','https://example.invalid')
+            """,
+                (key, str(number)),
+            ).lastrowid
+            add_passages(
+                db,
+                row,
+                key,
+                "prepared",
+                [Passage("caption", "Paid partnership with Blue Spring.")],
+            )
+    store.initialize()
+    backup = next(tmp_path.glob("previous.sqlite3.v2-*.bak"))
+    with sqlite3.connect(backup) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("SELECT COUNT(*) FROM passages").fetchone()[0] == 30
+    first = Reviews(store)
+    key = first.save_profile(Profile.model_validate(PROFILE))["id"]
+    assert first.step()
+    remaining = first.profile(key)["posts_pending"]
+    assert 0 < remaining < 30
+    restarted = Reviews(Store(store.database))
+    while restarted.step():
+        pass
+    assert restarted.profile(key)["posts_pending"] == 0
+    assert len(restarted.list(key, None, 0, 100)["items"]) == 30
+
+
+def test_cli_import_question_and_review(tmp_path):
+    database = tmp_path / "cli.sqlite3"
+    bundle = write_bundle(
+        tmp_path,
+        [
+            post(
+                "clip",
+                transcript=[transcript("Paid partnership with Blue Spring.", 7300)],
+            )
+        ],
+    )
+    config = tmp_path / "profile.json"
+    config.write_text(json.dumps(PROFILE), encoding="utf-8-sig")
+    command = [sys.executable, "-m", "peitho", "--db", str(database)]
+
+    def run(*args):
+        return subprocess.check_output(
+            [*command, *map(str, args)], text=True, timeout=20
+        )
+
+    assert "Indexed 1 posts" in run("import", bundle)
+    answer = json.loads(run("ask", "@DEMO_STUDIO", "Has she talked about Blue Spring?"))
+    assert (
+        answer["status"] == "supported" and answer["citations"][0]["start_ms"] == 7300
+    )
+    profile = json.loads(run("vetting", "create-profile", config))
+    assert json.loads(run("vetting", "index")) == {"status": "complete"}
+    (finding,) = json.loads(run("vetting", "findings", profile["id"]))["items"]
+    decision = tmp_path / "review.json"
+    decision.write_text(
+        json.dumps({"action": "dismiss", "version": finding["version"]}),
+        encoding="utf-8",
+    )
+    assert (
+        json.loads(run("vetting", "review", finding["id"], decision))["status"]
+        == "dismissed"
+    )
