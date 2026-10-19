@@ -98,7 +98,24 @@ class Detector:
         findings = {}
         for row in passages:
             text = row["text"]
-            spans = [0, *(item.end() for item in CLAUSE.finditer(text)), len(text)]
+            # Punctuation inside a brand name ("Dr. Jart") does not end a clause.
+            folded, origin = folded_text(text)
+            names_at = [
+                (origin[item.start()], origin[item.end() - 1] + 1)
+                for item in self.aliases.finditer(folded)
+            ]
+            spans = [
+                0,
+                *(
+                    item.end()
+                    for item in CLAUSE.finditer(text)
+                    if not any(
+                        left < item.start() and item.end() < right
+                        for left, right in names_at
+                    )
+                ),
+                len(text),
+            ]
             for start, end in pairwise(spans):
                 clause, positions = folded_text(text[start:end])
                 masked = URL.sub(lambda item: " " * len(item[0]), clause)

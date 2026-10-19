@@ -164,6 +164,29 @@ def test_semantic_only_matches_are_offered_without_claiming_support(tmp_path):
     assert chosen["citations"][0]["quote"] == quote and chosen["related"] == []
 
 
+@pytest.mark.parametrize(
+    ("name", "written"),
+    [
+        ("e.l.f.", "e.l.f."),
+        ("L'Oreal", "L’Oréal"),
+        ("L'Oreal", "Loreal"),
+        ("Dr. Jart", "Dr. Jart"),
+        ("Ben & Jerry's", "Ben & Jerry's"),
+    ],
+)
+def test_punctuated_brand_names_are_attributed(name, written):
+    profile = Profile(
+        brand={"name": "Mine"}, category="x", competitors=[{"name": name}]
+    )
+    text = f"Sponsored by {written} today"
+    results = Detector.compile(profile.model_dump()).scan(
+        [{"text": text, "evidence_id": "e", "source_kind": "caption"}]
+    )
+    (item,) = results.values()
+    assert (item["brand"]["name"], item["tier"]) == (name, "disclosed")
+    assert written in item["evidence"][0]["quote"]
+
+
 def test_initialism_brand_does_not_match_the_plain_word():
     profile = Profile(
         brand={"name": "Mine"}, category="x", competitors=[{"name": "e.l.f."}]
