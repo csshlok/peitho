@@ -63,6 +63,7 @@ class Answer(BaseModel):
     coverage: Coverage
     claims: list[Claim]
     citations: list[Citation]
+    related: list[Citation]
 
 
 class BrandProfile(BaseModel):

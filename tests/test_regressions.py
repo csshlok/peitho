@@ -132,6 +132,38 @@ def test_question_phrasing_is_not_a_required_term(tmp_path, question):
     assert questions(store).ask("demo_studio", question)["status"] == "supported"
 
 
+class Semantic:
+    def __init__(self, store):
+        self.store = store
+
+    def find(self, *_args, **_kwargs):
+        return search(self.store.database, "noturno", None, 5)
+
+
+def test_semantic_only_matches_are_offered_without_claiming_support(tmp_path):
+    store, runner = workspace(tmp_path)
+    quote = "Uso este creme noturno antes de dormir."
+    run_import(
+        runner,
+        runner.queue(write_bundle(tmp_path, [post("one", caption=quote)])),
+    )
+    question = "Has this creator talked about a night cream?"
+    answer = questions(store, Semantic(store)).ask("demo_studio", question)
+    assert answer["status"] == "no_match" and answer["claims"] == []
+    assert [item["quote"] for item in answer["related"]] == [quote]
+    assert "related" in answer["summary"]
+
+    class Pick:
+        def select(self, _packet):
+            from peitho.answer_model import Selection
+
+            return Selection(excerpts=[1])
+
+    chosen = questions(store, Semantic(store), Pick()).ask("demo_studio", question)
+    assert chosen["status"] == "supported" and chosen["method"] == "model_selected"
+    assert chosen["citations"][0]["quote"] == quote and chosen["related"] == []
+
+
 def test_json_lines_blank_lines_are_ignored(tmp_path):
     _, runner = workspace(tmp_path, batch_size=1)
     bundle = tmp_path / "bundle.jsonl"

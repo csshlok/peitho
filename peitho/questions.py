@@ -198,6 +198,15 @@ def extract(row, patterns):
     return None
 
 
+def nearest(row):
+    """Quote the passage window that semantic search matched."""
+    span = row.get("matched_span")
+    start = span["start_char"] if span else 0
+    end = min(span["end_char"] if span else len(row["text"]), start + EXCERPT_CHARS)
+    evidence = {key: value for key, value in row.items() if key != "matched_span"}
+    return cite(evidence, start, end)
+
+
 def pack(question, excerpts):
     packet = {"question": question, "excerpts": []}
     for i, item in enumerate(excerpts, 1):
@@ -247,14 +256,23 @@ class Questions:
         excerpts = []
         seen = set()
         for row in (*lexical, *semantic):
+            if len(excerpts) == MAX_EXCERPTS:
+                break
             if row["post_id"] in seen:
                 continue
             row = {key: value for key, value in row.items() if key != "matched_span"}
             if excerpt := extract(row, patterns):
                 seen.add(row["post_id"])
                 excerpts.append(excerpt)
-                if len(excerpts) == MAX_EXCERPTS:
-                    break
+        # Meaning-only matches are not proof: a model may select them, otherwise they
+        # are listed separately for the reader to judge.
+        direct = len(excerpts)
+        for row in semantic:
+            if len(excerpts) == MAX_EXCERPTS:
+                break
+            if row["post_id"] not in seen:
+                seen.add(row["post_id"])
+                excerpts.append(nearest(row))
 
         packet, size = pack(question, excerpts)
         choice = self.model.select(packet) if size else None
@@ -286,7 +304,12 @@ class Questions:
         citations = (
             [safe[i] for i in numbers]
             if generated
-            else list(safe.values())[:MAX_CLAIMS]
+            else [item for i, item in safe.items() if i <= direct][:MAX_CLAIMS]
+        )
+        related = (
+            []
+            if citations
+            else [item for i, item in safe.items() if i > direct][:MAX_CLAIMS]
         )
         posts = stats["posts"]
         if citations:
@@ -298,6 +321,10 @@ class Questions:
         else:
             state = "insufficient_coverage"
             summary = f"No matching evidence was found. {stats['searchable_posts']} of {posts} indexed posts in this date range have searchable text, and archive coverage is incomplete."
+        if related:
+            summary += (
+                f" {len(related)} possibly related passages are listed for review."
+            )
         return {
             "creator": creator,
             "question": question,
@@ -310,4 +337,5 @@ class Questions:
                 for item in citations
             ],
             "citations": citations,
+            "related": related,
         }
