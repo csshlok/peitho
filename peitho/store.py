@@ -13,16 +13,8 @@ from uuid import uuid4
 from .retrieval_schema import RETRIEVAL_SCHEMA
 from .review_schema import REVIEW_SCHEMA
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 3
 VISIBLE = "(p.media_id IS NULL OR media.status IN ('transcribed','recognized'))"
-INSTAGRAM_SCHEMA = """
-CREATE TABLE instagram_imports (
-    job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
-    post_limit INTEGER NOT NULL CHECK (post_limit BETWEEN 1 AND 30),
-    download_media INTEGER NOT NULL CHECK (download_media IN (0,1)),
-    coverage TEXT
-);
-"""
 SCHEMA = """
 CREATE TABLE posts (
     id INTEGER PRIMARY KEY,
@@ -174,6 +166,12 @@ def add_passages(
     )
 
 
+def media_slot(item, index: int) -> str:
+    if item.slide is not None:
+        return f"{item.kind}:slide:{item.slide}"
+    return f"{item.kind}:item:{index}"
+
+
 def prepared_passages(post) -> list[Passage]:
     passages = [Passage("caption", post.caption)] if post.caption else []
     passages.extend(
@@ -309,7 +307,9 @@ class Store:
         connection.execute("DROP TABLE evidence")
         connection.execute("DROP TABLE legacy_posts")
 
-    def publish_post(self, connection, job_id: str, creator: str, post) -> None:
+    def publish_post(
+        self, connection, job_id: str, creator: str, post, unchanged=frozenset()
+    ) -> None:
         key = post_identity(creator, post.id)
         prepared = prepared_passages(post)
         digest = prepared_digest(prepared)
@@ -342,11 +342,13 @@ class Store:
             add_passages(connection, post_id, key, "prepared", prepared)
 
         for index, item in enumerate(post.media, 1):
-            slot = (
-                f"{item.kind}:slide:{item.slide}"
-                if item.slide is not None
-                else f"{item.kind}:item:{index}"
-            )
+            slot = media_slot(item, index)
+            if (key, slot) not in unchanged:
+                # Replaced or missing bytes: hide the old text until it is extracted again.
+                connection.execute(
+                    "UPDATE media SET digest=NULL, output_status=NULL WHERE post_id=? AND slot=?",
+                    (post_id, slot),
+                )
             connection.execute(
                 """
                 INSERT INTO media (post_id, slot, job_id, path, kind, slide) VALUES (?, ?, ?, ?, ?, ?)
