@@ -1,5 +1,7 @@
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 
 import pytest
@@ -14,6 +16,7 @@ from test_backend import (
 from test_retrieval import MissingModel, transcript
 
 from peitho.answer_model import LocalAnswerModel, Selection
+from peitho.embeddings import EmbeddingModel
 from peitho.enrichment import Enrichment
 from peitho.jobs import JobRunner
 from peitho.questions import PACKET_BYTES
@@ -271,3 +274,50 @@ def test_loopback_model_http_contract_and_malformed_responses(monkeypatch):
             thread.join()
     assert {path for path, _ in received} == {"/api/generate"}
     assert received[0][1]["format"]["additionalProperties"] is False
+
+
+@pytest.mark.skipif(
+    os.getenv("PEITHO_RUN_ANSWER_MODEL_TESTS") != "1",
+    reason="requires a local Ollama model",
+)
+def test_real_local_answer_generation_with_e5(tmp_path, monkeypatch):
+    model_path = Path(__file__).resolve().parents[1] / ".peitho" / "models"
+    store = Store(tmp_path / "archive.sqlite3")
+    worker = Enrichment(store, EmbeddingModel(model_path))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    runtime = LocalAnswerModel()
+    compact = []
+
+    class MeasuredModel:
+        def select(self, packet):
+            compact.append(packet)
+            return runtime.select(packet)
+
+    full_text = "Hoje mostrei várias receitas de pão e café. " * 42 + QUOTE
+    with client_for(store, enrichment=worker, answer_model=MeasuredModel()) as client:
+        bundle = write_bundle(
+            tmp_path, [post("original", transcript=[transcript(full_text, 12400)])]
+        )
+        assert wait_job(client, queue(client, bundle))["status"] == "completed"
+        answer = ask(client)
+        assert answer["status"] == "supported"
+        assert answer["method"] == "model_selected"
+        assert QUOTE in answer["citations"][0]["quote"]
+        assert answer["citations"][0]["start_ms"] == 12400
+    baseline = json.dumps(
+        {"question": QUESTION, "excerpts": [{"number": 1, "quote": full_text}]},
+        ensure_ascii=False,
+    )
+    fuller = runtime.select(baseline)
+    assert len(compact[0].encode()) < len(baseline.encode())
+    print(
+        json.dumps(
+            {
+                "compact_bytes": len(compact[0].encode()),
+                "fuller_bytes": len(baseline.encode()),
+                "compact_hit": True,
+                "fuller_hit": fuller == Selection(excerpts=[1]),
+            }
+        ),
+        flush=True,
+    )
