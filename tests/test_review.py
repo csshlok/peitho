@@ -1,10 +1,21 @@
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from test_backend import (
+    client_for,
+    post,
+    queue,
+    wait_job,
+    write_bundle,
+)
+from test_retrieval import MissingModel, transcript
 
 from peitho.detection import Detector
+from peitho.enrichment import Enrichment
 from peitho.review import Profile
+from peitho.store import Store
 
 PROFILE = {
     "brand": {"name": "Harbor Labs"},
@@ -139,3 +150,236 @@ def test_labelled_fixture_sponsorship_precision_and_recall():
         json.dumps({"labelled_fixture_posts": len(fixture), "scores": scores}),
         flush=True,
     )
+
+
+def test_profile_and_review_lifecycle_with_original_citations(tmp_path):
+    store = Store(tmp_path / "archive.sqlite3")
+    original = post(
+        "deal",
+        caption="News",
+        post_type="reel",
+        published_on="2024-01-14",
+        transcript=[transcript("Parceria paga com @novaglow.", 18_400)],
+    )
+    archive = write_bundle(
+        tmp_path,
+        [
+            original,
+            post("gift", caption="Gifted by Blue Spring."),
+            post("labeled", paid_partnership="@BlueSpring"),
+            post("generic", paid_partnership=True),
+            post("normal", caption="I bought Lúmina yesterday."),
+        ],
+    )
+    other = write_bundle(
+        tmp_path,
+        [post("outside", caption="Paid partnership with Lúmina.")],
+        creator="outsider",
+        name="other.json",
+    )
+    with client_for(store, enrichment=Enrichment(store, MissingModel())) as client:
+        profile = profile_for(client)
+        key = profile["id"]
+        for bundle in (archive, other):
+            assert wait_job(client, queue(client, bundle))["status"] == "completed"
+        drain(client, key)
+        params = {"creator": "@DEMO_STUDIO"}
+        page = listing(client, key, limit=2, **params)
+        second = listing(client, key, after=page["next_after"], **params)
+        assert len(page["items"]) + len(second["items"]) == 5
+        assert second["next_after"] is None
+        rows = {
+            item["evidence"][0]["source_id"]: item
+            for item in page["items"] + second["items"]
+        }
+        assert rows["gift"]["tier"] == "possible_commercial"
+        assert rows["labeled"]["evidence"][0]["source_kind"] == "disclosure"
+        assert rows["generic"]["brand"]["role"] == "unassigned"
+        assert rows["normal"]["tier"] == "organic_mention"
+        assert len(listing(client, key)["items"]) == 6
+        dated = listing(client, key, start="2024-01-14", end="2024-01-14")
+        assert [item["id"] for item in dated["items"]] == [rows["deal"]["id"]]
+        assert (
+            client.get(
+                "/v1/findings",
+                params={"profile_id": key, "start": "2026-01-02", "end": "2026-01-01"},
+            ).status_code
+            == 422
+        )
+        summary = client.get(
+            "/v1/findings/summary", params={"profile_id": key, **params}
+        ).json()
+        assert summary["latest_disclosed"]["id"] == rows["labeled"]["id"]
+        assert summary["latest_possible"]["id"] == rows["gift"]["id"]
+        assert summary["posts_pending"] == 0
+
+        deal = rows["deal"]
+        endpoint = f"/v1/findings/{deal['id']}"
+        (evidence,) = deal["evidence"]
+        assert (
+            evidence["start_ms"] == 18_400
+            and evidence["quote"] == "Parceria paga com @novaglow."
+        )
+        canonical = client.get(f"/v1/evidence/{evidence['evidence_id']}").json()
+        assert canonical["text"] == evidence["quote"]
+        assert client.get(endpoint).json() == deal
+        assert (
+            client.post(
+                endpoint + "/reviews",
+                json={"action": "edit", "version": deal["version"]},
+            ).status_code
+            == 422
+        )
+        edit = client.post(
+            endpoint + "/reviews",
+            json={
+                "action": "edit",
+                "version": deal["version"],
+                "tier": "possible_commercial",
+                "note": "Check attribution",
+            },
+        ).json()
+        assert (
+            edit["status"] == "pending"
+            and edit["effective_tier"] == "possible_commercial"
+        )
+        request = {
+            "action": "approve",
+            "version": deal["version"],
+            "previous_review_id": edit["review"]["id"],
+        }
+        with ThreadPoolExecutor(2) as pool:
+            responses = list(
+                pool.map(
+                    lambda _item: client.post(endpoint + "/reviews", json=request),
+                    range(2),
+                )
+            )
+        assert sorted(response.status_code for response in responses) == [200, 409]
+        approved = client.get(endpoint).json()
+        assert (
+            approved["status"] == "approved"
+            and approved["review"]["note"] == "Check attribution"
+        )
+        assert listing(client, key, status="approved", tier="possible_commercial")[
+            "items"
+        ] == [approved]
+
+        repeat = write_bundle(tmp_path, [original], name="repeat.json")
+        assert wait_job(client, queue(client, repeat))["status"] == "completed"
+        drain(client, key)
+        assert client.get(endpoint).json() == approved
+
+        original["transcript"] = [transcript("Recebido de Nova Glow.", 24_000)]
+        replacement = write_bundle(tmp_path, [original], name="replacement.json")
+        assert wait_job(client, queue(client, replacement))["status"] == "completed"
+        drain(client, key)
+        refreshed = client.get(endpoint).json()
+        assert (
+            refreshed["status"] == "needs_review"
+            and refreshed["version"] == deal["version"] + 1
+        )
+        assert refreshed["evidence"][0]["start_ms"] == 24_000
+        assert client.get(f"/v1/evidence/{evidence['evidence_id']}").status_code == 404
+        assert client.post(endpoint + "/reviews", json=request).status_code == 409
+        dismissed = client.post(
+            endpoint + "/reviews",
+            json={
+                "action": "dismiss",
+                "version": refreshed["version"],
+                "previous_review_id": approved["review"]["id"],
+            },
+        ).json()
+        assert dismissed["status"] == "dismissed"
+        history = client.get(endpoint + "/reviews", params={"limit": 2}).json()
+        assert [item["action"] for item in history["items"]] == ["edit", "approve"]
+        assert history["items"][1]["snapshot"]["evidence"][0] == evidence
+        page = client.get(
+            endpoint + "/reviews", params={"after": history["next_after"]}
+        ).json()
+        assert page["items"][0]["action"] == "dismiss"
+
+        cleared = write_bundle(
+            tmp_path, [post("deal", caption="A cooking class.")], name="removed.json"
+        )
+        assert wait_job(client, queue(client, cleared))["status"] == "completed"
+        drain(client, key)
+        assert client.get(endpoint).json()["active"] is False
+        assert deal["id"] not in {item["id"] for item in listing(client, key)["items"]}
+        assert deal["id"] in {
+            item["id"] for item in listing(client, key, include_inactive=True)["items"]
+        }
+
+
+def test_profile_edits_rescan_aliases_and_keep_old_review_history(tmp_path):
+    store = Store(tmp_path / "archive.sqlite3")
+    with client_for(store, enrichment=Enrichment(store, MissingModel())) as client:
+        bundle = write_bundle(
+            tmp_path, [post("old", caption="Paid partnership with Nova Glow.")]
+        )
+        assert wait_job(client, queue(client, bundle))["status"] == "completed"
+        profile = profile_for(client)
+        key = profile["id"]
+        drain(client, key)
+        (original,) = listing(client, key)["items"]
+        endpoint = f"/v1/findings/{original['id']}/reviews"
+        response = client.post(
+            endpoint, json={"version": original["version"], "action": "approve"}
+        )
+        assert response.status_code == 200
+
+        updated = {
+            **PROFILE,
+            "competitors": [{"name": "A Different Brand"}],
+            "version": 1,
+        }
+        path = f"/v1/brand-profiles/{key}"
+        assert client.put(path, json=updated).json()["version"] == 2
+        assert client.put(path, json=updated).status_code == 409
+        drain(client, key)
+        assert {item["brand"]["role"] for item in listing(client, key)["items"]} == {
+            "unassigned"
+        }
+        assert (
+            client.get(endpoint).json()["items"][0]["snapshot"]["evidence"]
+            == original["evidence"]
+        )
+        assert client.get(path + "-missing").status_code == 404
+        assert (
+            client.get(
+                "/v1/findings", params={"profile_id": key, "limit": 101}
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/v1/brand-profiles", json=PROFILE, headers={"Authorization": ""}
+            ).status_code
+            == 401
+        )
+        second = profile_for(client)
+        profiles = client.get("/v1/brand-profiles", params={"limit": 1}).json()
+        assert profiles["items"][0]["id"] == key
+        assert (
+            client.get(
+                "/v1/brand-profiles", params={"after": profiles["next_after"]}
+            ).json()["items"][0]["id"]
+            == second["id"]
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_brand",
+    [
+        {"name": "..."},
+        {"name": "nova glow"},
+        {"name": "Good", "aliases": ["Lumina"]},
+        {"name": "Good", "handles": ["NOVAGLOW"]},
+        {"name": "Good", "handles": ["..."]},
+    ],
+)
+def test_profile_rejects_empty_or_ambiguous_aliases(bad_brand):
+    with pytest.raises(ValueError):
+        Profile.model_validate(
+            {**PROFILE, "competitors": [PROFILE["competitors"][0], bad_brand]}
+        )
