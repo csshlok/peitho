@@ -9,7 +9,7 @@ from .archive import EVIDENCE_FIELDS, search
 from .embeddings import ModelUnavailable
 from .enrichment import Enrichment
 from .manifest import creator_handle
-from .store import VISIBLE, Store
+from .store import VISIBLE, Store, visible_media
 from .vectors import MATRIX_BATCH, matrix
 
 JOIN = "JOIN passages p ON p.id=v.passage_id JOIN posts post ON post.id=p.post_id LEFT JOIN media ON media.id=p.media_id"
@@ -18,13 +18,13 @@ POST_SCAN = """
     CROSS JOIN embedding_vectors v ON v.passage_id=p.id
     LEFT JOIN media ON media.id=p.media_id
 """
-TAG_FILTER = """
+TAG_FILTER = f"""
     post.id IN (
         SELECT post_id FROM tag_overrides WHERE tag_id=? AND label IS NOT NULL
         UNION
         SELECT a.post_id FROM automatic_tags a JOIN passages tp ON tp.id=a.passage_id
         LEFT JOIN media tm ON tm.id=tp.media_id
-        WHERE a.tag_id=? AND (tp.media_id IS NULL OR tm.status IN ('transcribed','recognized'))
+        WHERE a.tag_id=? AND (tp.media_id IS NULL OR {visible_media("tm")})
         AND NOT EXISTS (SELECT 1 FROM tag_overrides o WHERE o.post_id=a.post_id AND o.tag_id=a.tag_id)
     )
 """
