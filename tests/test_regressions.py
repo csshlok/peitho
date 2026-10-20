@@ -213,6 +213,58 @@ def test_cancelled_publish_is_reported_as_incomplete_until_reimported(tmp_path):
     assert questions(store).ask("demo_studio", "Valeora")["coverage"]["complete"]
 
 
+def test_extracted_text_survives_a_running_or_cancelled_reimport(tmp_path):
+    store, runner = workspace(tmp_path)
+    bundle = image_bundle(tmp_path)
+    run_import(runner, runner.queue(bundle))
+    job = runner.queue(bundle)
+    runner.step()
+    runner.step()
+    assert runner.status(job)["stage"] == "media"
+    assert len(found(store)) == 1
+    runner.change(job, "cancel")
+    runner.step()
+    assert len(found(store)) == 1
+
+
+def test_media_that_disappears_stays_hidden_on_later_reimports(tmp_path):
+    store, runner = workspace(tmp_path)
+    bundle = image_bundle(tmp_path)
+    run_import(runner, runner.queue(bundle))
+    (tmp_path / "slide.png").unlink()
+    run_import(runner, runner.queue(bundle))
+    assert found(store) == []
+    runner.queue(bundle)
+    runner.step()
+    runner.step()
+    assert found(store) == []
+
+
+def test_identical_reimport_keeps_an_approval(tmp_path):
+    store, runner = workspace(tmp_path)
+    bundle = image_bundle(tmp_path)
+    run_import(runner, runner.queue(bundle))
+    reviews = Reviews(store)
+    profile = reviews.save_profile(
+        Profile(brand={"name": "Mine"}, category="x", competitors=[{"name": "Valeora"}])
+    )
+    while reviews.step():
+        pass
+    (finding,) = reviews.list(profile["id"], None, 0, 10)["items"]
+    reviews.perform(
+        finding["id"], ReviewAction(action="approve", version=finding["version"])
+    )
+    runner.queue(bundle)
+    runner.step()
+    runner.step()
+    while reviews.step():
+        pass
+    drain(runner)
+    while reviews.step():
+        pass
+    assert reviews.finding(finding["id"])["status"] == "approved"
+
+
 def test_json_lines_blank_lines_are_ignored(tmp_path):
     _, runner = workspace(tmp_path, batch_size=1)
     bundle = tmp_path / "bundle.jsonl"
