@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -20,7 +21,7 @@ from .instagram import (
 )
 from .manifest import Post, media_path, prepare_snapshot, read_batch, validation_message
 from .media import Extraction, LocalMedia, MediaError, MediaInterrupted, stage_media
-from .store import Store, add_passages, now
+from .store import Store, add_passages, media_slot, now, post_identity
 
 BATCH_SIZE = 128
 TERMINAL = {"cancelled", "failed", "completed"}
@@ -542,11 +543,15 @@ class JobRunner:
                 if input_bytes >= 4 * 1024 * 1024:
                     break
             staged.close()
+            # Hash attachments before taking the write transaction.
+            unchanged = self.unchanged_media(connection, job, posts)
             connection.execute("BEGIN IMMEDIATE")
             if self.apply_action(connection, job["id"]):
                 return
             for post in posts:
-                self.store.publish_post(connection, job["id"], job["creator"], post)
+                self.store.publish_post(
+                    connection, job["id"], job["creator"], post, unchanged
+                )
             published = job["published_posts"] + len(posts)
             if last_ordinal:
                 connection.execute(
@@ -562,6 +567,36 @@ class JobRunner:
                     job["id"],
                 ),
             )
+
+    def unchanged_media(self, connection, job, posts) -> set[tuple[str, str]]:
+        """Find reimported attachments whose bytes match the committed extraction."""
+        root = Path(job["manifest"]).parent
+        stop = self.interrupted(job["id"])
+        same = set()
+        for post in posts:
+            key = post_identity(job["creator"], post.id)
+            digests = {
+                row["slot"]: row["digest"]
+                for row in connection.execute(
+                    """
+                    SELECT media.slot, media.digest FROM media JOIN posts ON posts.id=media.post_id
+                    WHERE posts.public_id=? AND media.output_status IS NOT NULL
+                """,
+                    (key,),
+                )
+            }
+            for index, item in enumerate(post.media, 1):
+                slot = media_slot(item, index)
+                if slot not in digests or not item.path or stop():
+                    continue
+                try:
+                    with media_path(root, item.path).open("rb") as stream:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                except (OSError, ValueError):
+                    continue
+                if digest == digests[slot]:
+                    same.add((key, slot))
+        return same
 
     def process_media(self, job) -> None:
         with self.store.connect() as connection:
