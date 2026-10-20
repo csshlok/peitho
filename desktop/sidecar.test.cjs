@@ -49,6 +49,32 @@ test('the Electron main launcher verifies identity, imports, and stops the sidec
     assert.equal(tagged.length, 1);
     const tags = await (await sidecar.request(`/v1/posts/${tagged[0].post_id}/tags`)).json();
     assert.ok(tags.tags.some((item) => item.evidence.some((source) => source.quote === 'Paid partnership')));
+    const jsonPost = (pathname, body) => sidecar.request(pathname, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const answer = await (await jsonPost('/v1/creators/demo_studio/ask', {
+      question: 'Has she talked about Valeora?',
+    })).json();
+    assert.equal(answer.status, 'supported');
+    assert.ok(answer.citations.some((source) => source.start_ms === 12_400));
+    const profile = await (await jsonPost('/v1/brand-profiles', {
+      brand: { name: 'Peitho Labs' }, category: 'Skincare', competitors: [{ name: 'Valeora' }],
+    })).json();
+    let progress;
+    const reviewLimit = Date.now() + 10_000;
+    while (Date.now() < reviewLimit) {
+      progress = await (await sidecar.request(`/v1/brand-profiles/${profile.id}`)).json();
+      if (progress.posts_pending === 0) break;
+      await delay(40);
+    }
+    assert.equal(progress?.posts_pending, 0);
+    const findings = await (await sidecar.request(`/v1/findings?profile_id=${profile.id}&tier=disclosed`)).json();
+    assert.equal(findings.items.length, 1);
+    const finding = findings.items[0];
+    const approved = await (await jsonPost(`/v1/findings/${finding.id}/reviews`, {
+      action: 'approve', version: finding.version,
+    })).json();
+    assert.equal(approved.status, 'approved');
   } finally {
     await sidecar.stop();
     const exit = await sidecar.exited;
