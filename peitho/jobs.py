@@ -688,8 +688,11 @@ class JobRunner:
                 )
             elif error:
                 connection.execute(
-                    "UPDATE media SET status=?, error_code=?, error=? WHERE id=?",
-                    (error.status, error.code, str(error), item["id"]),
+                    """
+                    UPDATE media SET status=?, error_code=?, error=?,
+                        output_status=CASE WHEN ?='blocked' THEN output_status END WHERE id=?
+                    """,
+                    (error.status, error.code, str(error), error.status, item["id"]),
                 )
             else:
                 self.save_media(connection, item, result, digest, engine)
