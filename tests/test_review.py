@@ -1,9 +1,11 @@
 import json
+import os
 import sqlite3
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 
 import pytest
 from test_backend import (
@@ -568,3 +570,57 @@ def test_profile_revision_prevents_publication_of_in_flight_scan(tmp_path, monke
     assert service.step()
     (finding,) = service.list(profile, None, 0, 100)["items"]
     assert finding["brand"]["role"] == "unassigned"
+
+
+@pytest.mark.archive_scale
+@pytest.mark.skipif(
+    os.getenv("PEITHO_RUN_REVIEW_SCALE") != "1", reason="large findings benchmark"
+)
+def test_large_findings_scan_resumes_with_a_bounded_cursor(tmp_path):
+    store = Store(tmp_path / "large.sqlite3")
+    store.initialize()
+    count = 100_000
+    with store.connect() as db:
+        db.executemany(
+            """INSERT INTO posts(id,public_id,creator,source_id,published_on,permalink) VALUES
+            (?,?,?,?,?,'https://example.invalid')""",
+            (
+                (
+                    i,
+                    f"post-{i}",
+                    f"archive{i % 100:02d}",
+                    str(i),
+                    date(2026, 1, i % 28 + 1).isoformat(),
+                )
+                for i in range(1, count + 1)
+            ),
+        )
+        db.executemany(
+            """INSERT INTO passages(public_id,post_id,source_kind,text) VALUES
+            (?,?,'caption',?)""",
+            (
+                (
+                    f"ev-{i}",
+                    i,
+                    "Gifted by Blue Spring."
+                    if i % 101 == 0
+                    else "An unrelated archive entry.",
+                )
+                for i in range(1, count + 1)
+            ),
+        )
+    runner = Reviews(store)
+    profile = runner.save_profile(Profile.model_validate(PROFILE))["id"]
+    started = time.monotonic()
+    for _ in range(20):
+        assert runner.step()
+    assert 0 < runner.profile(profile)["posts_pending"] < count
+    restarted = Reviews(Store(store.database))
+    while restarted.step():
+        pass
+    assert restarted.profile(profile)["posts_pending"] == 0
+    with store.connect(read_only=True) as db:
+        assert db.execute("SELECT count(*) FROM findings").fetchone()[0] == count // 101
+    print(
+        f"findings_scale posts={count} creators=100 elapsed_s={time.monotonic() - started:.2f}"
+    )
