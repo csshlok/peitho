@@ -68,6 +68,16 @@ uv run --no-sync python -m peitho search --creator demo_studio --tag topic:spons
 
 Filter by creator, normalized tag ID, inclusive dates (`--from`, `--to`), source (`--source`), post type (`--post-type`), or known passage language (`--language`). Use a tag alone to browse posts with that tag and matching source evidence. The demo and CLI also run without the retrieval extra for keyword search and tagging.
 
+## Ask a creator question
+
+```powershell
+uv run --no-sync python -m peitho ask demo_studio 'Has this creator talked about Valeora?'
+```
+
+The response includes the indexed date range, caption and media coverage, and claims with exact quotes, post links, slide numbers, or transcript timestamps. The status is `supported`, `no_match`, or `insufficient_coverage`. Coverage describes the imported archive. The backend checks all returned evidence against the current archive and keeps the original language, negation, and attribution in the cited text. The command also accepts inclusive `--from` and `--to` dates.
+
+The built-in excerpt path works offline with English and Portuguese topic aliases. For model-assisted evidence selection, run a local Ollama server with cloud features disabled (`OLLAMA_NO_CLOUD=1`), pull a local model, and set `PEITHO_ANSWER_MODEL` to its name. The sidecar connects to `127.0.0.1` and uses `PEITHO_ANSWER_PORT` only if you use a port other than `11434`. If the model is unavailable or returns invalid selections, Peitho returns validated excerpts directly. [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs)
+
 ## Electron integration
 
 `desktop/sidecar.cjs` exports `startSidecar`. Give it the Python executable, the workspace database path, and the working directory containing the Python package. It creates a per-launch token, starts the sidecar on a random loopback port, verifies the reported process identity, and returns an authenticated request function for Electron main. Call `stop()` to close the sidecar. The rendered app can expose named IPC actions around these operations.
