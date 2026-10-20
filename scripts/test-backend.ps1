@@ -3,7 +3,9 @@ param(
     [switch]$Media,
     [switch]$Cuda,
     [switch]$Model,
-    [switch]$Scale
+    [switch]$AnswerModel,
+    [switch]$Scale,
+    [switch]$ReviewScale
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,7 +13,9 @@ $testSettings = @{
     PEITHO_RUN_MEDIA_TESTS = [string][int]($Media -or $Cuda)
     PEITHO_RUN_CUDA_TESTS = [string][int]$Cuda.IsPresent
     PEITHO_RUN_MODEL_TESTS = [string][int]$Model.IsPresent
+    PEITHO_RUN_ANSWER_MODEL_TESTS = [string][int]$AnswerModel.IsPresent
     PEITHO_RUN_VECTOR_SCALE = [string][int]$Scale.IsPresent
+    PEITHO_RUN_REVIEW_SCALE = [string][int]($Scale -or $ReviewScale)
     HF_HUB_OFFLINE = '1'
 }
 $previousSettings = @{}
