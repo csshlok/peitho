@@ -78,6 +78,21 @@ The response includes the indexed date range, caption and media coverage, and cl
 
 The built-in excerpt path works offline with English and Portuguese topic aliases. For model-assisted evidence selection, run a local Ollama server with cloud features disabled (`OLLAMA_NO_CLOUD=1`), pull a local model, and set `PEITHO_ANSWER_MODEL` to its name. The sidecar connects to `127.0.0.1` and uses `PEITHO_ANSWER_PORT` only if you use a port other than `11434`. If the model is unavailable or returns invalid selections, Peitho returns validated excerpts directly. [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs)
 
+## Review sponsorship and competitor findings
+
+Create a brand profile with your brand, category, and competitor names, aliases, and handles. A caption such as “Paid partnership with Valeora” is a disclosed finding. Gifts and discount codes are possible commercial signals for review. A brand name without nearby commercial evidence is recorded as an organic mention. Unattributed disclosures have an unassigned brand. A manifest can also carry `paid_partnership: true` for an imported label or `paid_partnership: "@brand"` for an imported label with a named partner.
+
+This example saves a profile and scans an archive while the sidecar is closed.
+
+```powershell
+'{"brand":{"name":"Harbor Labs"},"category":"Skincare","competitors":[{"name":"Valeora","aliases":["Valeora Skin"],"handles":["@valeora"]}]}' | Set-Content -Encoding utf8 profile.json
+$profile = uv run --no-sync python -m peitho vetting create-profile profile.json | ConvertFrom-Json
+uv run --no-sync python -m peitho vetting index
+uv run --no-sync python -m peitho vetting findings $profile.id --creator demo_studio
+```
+
+The sidecar scans as imports commit and resumes from the last saved cursor after restart. It exposes an approve, dismiss, and edit workflow. Submit the current finding `version` and the last `previous_review_id` if applicable. The archive preserves earlier review quotes. A changed citation or tier requires another review. Profile updates also require the current `version`.
+
 ## Electron integration
 
 `desktop/sidecar.cjs` exports `startSidecar`. Give it the Python executable, the workspace database path, and the working directory containing the Python package. It creates a per-launch token, starts the sidecar on a random loopback port, verifies the reported process identity, and returns an authenticated request function for Electron main. Call `stop()` to close the sidecar. The rendered app can expose named IPC actions around these operations.
@@ -98,6 +113,13 @@ The built-in excerpt path works offline with English and Portuguese topic aliase
 | `GET /v1/retrieval/status` | Model setup and pending tags, passages, and vectors |
 | `GET /v1/posts/{id}/tags` | Tag status, active tags, source quotes, and hidden IDs |
 | `PUT /v1/posts/{id}/tags` | Replace edits using `add` for custom labels and `hide` for automatic tag IDs |
+| `POST /v1/creators/{creator}/ask` | Answer a `question` against one archive, with optional `start` and `end` |
+| `GET /v1/brand-profiles` and `POST /v1/brand-profiles` | List and create brand profiles |
+| `GET /v1/brand-profiles/{id}` and `PUT /v1/brand-profiles/{id}` | Read pending scan count and update profile settings |
+| `GET /v1/findings` | Page by `profile_id`, with optional creator, date window, tier, and review status |
+| `GET /v1/findings/summary` | Count competitor findings and show the latest disclosed and possible signals |
+| `GET /v1/findings/{id}` | Read current evidence, version, and review state |
+| `GET /v1/findings/{id}/reviews` and `POST /v1/findings/{id}/reviews` | Page through reviews or record an approval, dismissal, or edit |
 
 ## Verify locally
 
@@ -105,7 +127,10 @@ The built-in excerpt path works offline with English and Portuguese topic aliase
 uv sync --python 3.13 --extra media --extra retrieval --extra gpu
 ./scripts/test-backend.ps1
 ./scripts/test-backend.ps1 -Cuda -Model
+./scripts/test-backend.ps1 -AnswerModel -ReviewScale
 ./scripts/test-backend.ps1 -Scale
 ```
 
 The default suite covers the API, CLI, Electron launcher, schema migration, stale evidence, vector and tag recovery, and keyword search during a forced restart in a 10,000-post import. `-Media` adds native CPU speech and OCR checks after media setup. `-Cuda` adds the NVIDIA acceptance test and also runs `-Media`. `-Model` checks the prepared offline E5 model with 20 English and 20 Portuguese queries. `-Scale` runs the on-disk comparison of exact and compressed vector search across 100 creators, 100,000 posts, and one million passages. The synthetic scale fixture uses production-sized vectors and takes several minutes and a few GB of temporary disk. Use `PEITHO_VECTOR_TEST_POSTS` and `PEITHO_VECTOR_TEST_PASSAGES` to set smaller loads.
+
+The default suite also covers scoped cited questions, invalid model responses, missing media, sponsorship tiers, overlapping aliases, stale and concurrent reviews, and original citations after reimport. `-AnswerModel` exercises a configured Ollama model with the prepared E5 model. `-ReviewScale` checks finding scans and checkpoint recovery across 100 creators and 100,000 posts. `-Scale` includes that findings benchmark.
