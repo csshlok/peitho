@@ -56,7 +56,7 @@ Save a JSON manifest alongside your authorized media. Use a stable post ID, an I
 }
 ```
 
-For large archives use `.jsonl` or `.ndjson`. The first line is the JSON object `{"schema_version":1,"creator":"demo_studio"}`. Each following line contains one post object. Imported posts become searchable in batches after validation. Reimporting a stable ID updates the post. Peitho reuses media output when its bytes and the extraction engine are unchanged.
+For large archives use `.jsonl` or `.ndjson`. The first line is the JSON object `{"schema_version":1,"creator":"demo_studio"}`. Each following line contains one post object. Imported posts become searchable in batches after validation. Reimporting a stable ID updates the post. Peitho reuses media output when its bytes and the extraction engine are unchanged. Blank lines are ignored. While a reimport is pending or after it is cancelled, text from byte-identical attachments stays searchable; text from replaced or missing files is hidden until extracted again. An import waiting on local setup does not hold back later imports.
 
 `peitho import` prints the job ID and its final status. Use `peitho job <id> status` to inspect it and `peitho job <id> resume` after installing a missing model or restarting a stopped CLI. A completed job may include individually failed or unavailable attachments. The existing captions stay searchable. The service removes its temporary media copies after a media item finishes and on recovery after a forced stop.
 
@@ -84,13 +84,13 @@ Filter by creator, normalized tag ID, inclusive dates (`--from`, `--to`), source
 uv run --no-sync python -m peitho ask demo_studio 'Has this creator talked about Valeora?'
 ```
 
-The response includes the indexed date range, caption and media coverage, and claims with exact quotes, post links, slide numbers, or transcript timestamps. The status is `supported`, `no_match`, or `insufficient_coverage`. Coverage describes the imported archive. The backend checks all returned evidence against the current archive and keeps the original language, negation, and attribution in the cited text. The command also accepts inclusive `--from` and `--to` dates.
+The response includes the indexed date range, caption and media coverage, and claims with exact quotes, post links, slide numbers, or transcript timestamps. The status is `supported`, `no_match`, or `insufficient_coverage`. Coverage describes the imported archive. The backend checks all returned evidence against the current archive and keeps the original language, negation, and attribution in the cited text. The command also accepts inclusive `--from` and `--to` dates. Passages that match only by meaning are returned in `related` for the reader to judge; they become claims only if the local answer model selects them. An import cancelled or failed partway through publishing leaves coverage incomplete until a later import completes.
 
 The built-in excerpt path works offline with English and Portuguese topic aliases. For model-assisted evidence selection, run a local Ollama server with cloud features disabled (`OLLAMA_NO_CLOUD=1`), pull a local model, and set `PEITHO_ANSWER_MODEL` to its name. The sidecar connects to `127.0.0.1` and uses `PEITHO_ANSWER_PORT` only if you use a port other than `11434`. If the model is unavailable or returns invalid selections, Peitho returns validated excerpts directly. [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs)
 
 ## Review sponsorship and competitor findings
 
-Create a brand profile with your brand, category, and competitor names, aliases, and handles. A caption such as “Paid partnership with Valeora” is a disclosed finding. Gifts and discount codes are possible commercial signals for review. A brand name without nearby commercial evidence is recorded as an organic mention. Unattributed disclosures have an unassigned brand. A manifest can also carry `paid_partnership: true` for an imported label or `paid_partnership: "@brand"` for an imported label with a named partner.
+Create a brand profile with your brand, category, and competitor names, aliases, and handles. A caption such as “Paid partnership with Valeora” is a disclosed finding. Gifts and discount codes are possible commercial signals for review. A brand name without nearby commercial evidence is recorded as an organic mention. Unattributed disclosures have an unassigned brand. Names with punctuation, such as `e.l.f.` or `L'Oreal`, match their common written forms. Profiles scanned by an earlier build keep their old results until the profile is changed or the posts are reimported with changes. A manifest can also carry `paid_partnership: true` for an imported label or `paid_partnership: "@brand"` for an imported label with a named partner.
 
 This example saves a profile and scans an archive while the sidecar is closed.
 
